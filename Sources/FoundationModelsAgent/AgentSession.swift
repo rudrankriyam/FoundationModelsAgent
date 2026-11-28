@@ -1328,11 +1328,13 @@ public actor AgentSession {
       )
       do {
         guard let timeout = configuration.responseTimeout else {
+          try Task.checkCancellation()
           return try await operation(session)
         }
         do {
           let box = try await withFoundationModelsAgentTimeout(timeout) {
-            NativeResponseBox(try await operation(session))
+            try Task.checkCancellation()
+            return NativeResponseBox(try await operation(session))
           }
           return box.response
         } catch is FoundationModelsAgentTimeoutMarker {
@@ -1352,7 +1354,9 @@ public actor AgentSession {
         let startedToolInvocation = await toolRuntime.hasStartedToolInvocation(runID: runID)
         let mayRetryAfterTools =
           !startedToolInvocation || configuration.allowsRetryAfterToolInvocation
-        guard attempt < retryPolicy.maximumAttempts,
+        guard !Task.isCancelled,
+          !(error is CancellationError),
+          attempt < retryPolicy.maximumAttempts,
           mayRetryAfterTools,
           retryPolicy.shouldRetry(error)
         else {
@@ -1580,6 +1584,7 @@ public actor AgentSession {
       let state = StreamAttemptState()
       do {
         let consume: @Sendable () async throws -> NativeStreamSnapshotBox<Content> = {
+          try Task.checkCancellation()
           let stream = makeStream(session)
           var lastSnapshot: LanguageModelSession.ResponseStream<Content>.Snapshot?
           for try await snapshot in stream {
@@ -1618,7 +1623,9 @@ public actor AgentSession {
         )
         let mayRetryAfterTools =
           !startedToolInvocation || configuration.allowsRetryAfterToolInvocation
-        guard attempt < retryPolicy.maximumAttempts,
+        guard !Task.isCancelled,
+          !(error is CancellationError),
+          attempt < retryPolicy.maximumAttempts,
           !emittedSnapshot,
           mayRetryAfterTools,
           retryPolicy.shouldRetry(error)

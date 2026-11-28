@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Cancelled responses stop before sending another model request, including
+  cancellation during a retry decision. This applies to streaming and ordinary
+  responses.
 - Restored compatibility with current Xcode 27 SDKs. Agent request metadata
   still accepts Codable values.
 - Breaking change for dynamic-profile tool authorizers. Authorization request
