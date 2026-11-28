@@ -3,15 +3,6 @@ import FoundationModels
 import FoundationModelsAgent
 import Testing
 
-private struct TrajectoryCustomSegment: Transcript.CustomSegment {
-  struct Content: Codable, Equatable, Sendable {
-    let value: String
-  }
-
-  let id: String
-  let content: Content
-}
-
 @Suite("FoundationModelsAgent evaluation trajectories")
 struct FoundationModelsAgentTrajectoryTests {
   @Test("Preserves tool ordering, canonical arguments, linkage, and denied outcomes")
@@ -101,7 +92,37 @@ struct FoundationModelsAgentTrajectoryTests {
     #expect(trajectory.destinationText == "Finished")
   }
 
-  @Test("Surfaces malformed arguments, orphaned turns, and custom segments")
+  @Test("Marks omitted replay metadata without exporting provider payloads")
+  func omittedReplayMetadata() throws {
+    let metadata = ["claude.content": GeneratedContent("provider-payload")]
+    let transcript = Transcript(entries: [
+      .reasoning(.init(id: "provider-reasoning", metadata: metadata, segments: [])),
+      .toolCalls(
+        .init([
+          .init(
+            id: "provider-call", metadata: metadata, toolName: "lookup",
+            arguments: GeneratedContent(properties: ["query": "fixture"])
+          )
+        ])
+      ),
+      .response(
+        .init(
+          id: "provider-response",
+          metadata: metadata,
+          segments: [.text(.init(id: "server-tool-placeholder", content: ""))]
+        )
+      ),
+    ])
+    let trajectory = FoundationModelsAgentTrajectory(transcript: transcript)
+
+    let omittedEntryIDs = trajectory.issues.filter { $0.kind == .unsupportedTranscriptMetadata }
+      .map(\.entryID)
+    #expect(omittedEntryIDs == ["provider-reasoning", "provider-call", "provider-response"])
+    let json = String(decoding: try JSONEncoder().encode(trajectory), as: UTF8.self)
+    #expect(!json.contains("provider-payload"))
+  }
+
+  @Test("Surfaces malformed arguments, orphaned turns, and unsupported attachments")
   func malformedAndUnsupportedEvidence() {
     let transcript = Transcript(entries: [
       .toolCalls(
@@ -121,10 +142,10 @@ struct FoundationModelsAgentTrajectoryTests {
           id: "orphan-output",
           toolName: "unknown",
           segments: [
-            .custom(
-              TrajectoryCustomSegment(
+            .attachment(
+              .init(
                 id: "provider-segment",
-                content: .init(value: "opaque")
+                content: .image(.init(imageURL: URL(fileURLWithPath: "/fixture.png")))
               )
             )
           ]
@@ -139,13 +160,12 @@ struct FoundationModelsAgentTrajectoryTests {
     #expect(kinds.contains(.unresolvedToolCall))
     #expect(!kinds.contains(.orphanedToolCall))
     #expect(kinds.contains(.orphanedToolOutput))
-    #expect(kinds.contains(.unsupportedCustomSegment))
+    #expect(kinds.contains(.unsupportedAttachment))
     #expect(
       trajectoryWithoutRun.steps
         .flatMap(\.segments)
         .contains {
-          $0.kind == .unsupportedCustom
-            && $0.unsupportedType?.contains("TrajectoryCustomSegment") == true
+          $0.kind == .unsupportedAttachment && $0.id == "provider-segment"
         }
     )
 

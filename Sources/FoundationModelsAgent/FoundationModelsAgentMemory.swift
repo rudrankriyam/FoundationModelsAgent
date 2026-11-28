@@ -172,45 +172,30 @@ public actor FileCheckpointStore: FoundationModelsAgentCheckpointStore {
       case .instructions(let instructions):
         try validate(segments: instructions.segments, entryID: instructions.id)
       case .prompt(let prompt):
-        guard prompt.metadata.isEmpty else {
-          throw FoundationModelsAgentCheckpointStoreError.typedMetadataRequiresRehydration(
-            entryID: prompt.id)
-        }
         try validate(segments: prompt.segments, entryID: prompt.id)
-      case .toolCalls(let calls):
-        for call in calls where !call.metadata.isEmpty {
-          throw FoundationModelsAgentCheckpointStoreError.typedMetadataRequiresRehydration(
-            entryID: call.id)
-        }
+      case .toolCalls:
+        continue
       case .toolOutput(let output):
         try validate(segments: output.segments, entryID: output.id)
       case .response(let response):
-        guard response.metadata.isEmpty else {
-          throw FoundationModelsAgentCheckpointStoreError.typedMetadataRequiresRehydration(
-            entryID: response.id)
-        }
         try validate(segments: response.segments, entryID: response.id)
       case .reasoning(let reasoning):
-        guard reasoning.metadata.isEmpty else {
-          throw FoundationModelsAgentCheckpointStoreError.typedMetadataRequiresRehydration(
-            entryID: reasoning.id)
-        }
         try validate(segments: reasoning.segments, entryID: reasoning.id)
-      @unknown default:
+      default:
         throw FoundationModelsAgentCheckpointStoreError.unsupportedTranscriptEntry
       }
     }
   }
 
   private func validate(segments: [Transcript.Segment], entryID: String) throws {
-    guard
-      !segments.contains(where: { segment in
-        if case .custom = segment { return true }
-        return false
-      })
-    else {
-      throw FoundationModelsAgentCheckpointStoreError.customSegmentRequiresRehydration(
-        entryID: entryID)
+    for segment in segments {
+      switch segment {
+      case .text, .structure, .attachment:
+        continue
+      @unknown default:
+        throw FoundationModelsAgentCheckpointStoreError.customSegmentRequiresRehydration(
+          entryID: entryID)
+      }
     }
   }
 }
@@ -245,15 +230,19 @@ public enum FoundationModelsAgentTranscriptRetention: Sendable {
         retainedTurns.append(turn)
         retainedCount += turn.count
       }
-      retained.history = ArraySlice(retainedTurns.reversed().flatMap { $0 })
+      retained.history.replaceSubrange(
+        retained.history.indices, with: retainedTurns.reversed().flatMap { $0 }
+      )
       return retained
     case .custom(let transform):
-      return try await transform(transcript)
+      let retained = try await transform(transcript)
+      try TranscriptReplayMetadata.validateRewrite(from: transcript, to: retained)
+      return retained
     }
   }
 
   private static func completeTurns(
-    in history: ArraySlice<Transcript.Entry>
+    in history: Transcript.HistoryView
   ) -> [[Transcript.Entry]] {
     var turns: [[Transcript.Entry]] = []
     var current: [Transcript.Entry] = []

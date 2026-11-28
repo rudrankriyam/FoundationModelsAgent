@@ -248,13 +248,24 @@ private final class ProfileFactoryCounter: @unchecked Sendable {
   }
 }
 
-private struct TestCustomSegment: Transcript.CustomSegment {
-  struct Content: Codable, Equatable, Sendable {
-    let value: String
+private final class TestRequestMetadata: Codable, Equatable, Sendable {
+  let values: [String]
+
+  init(values: [String]) {
+    self.values = values
   }
 
-  let id: String
-  let content: Content
+  static func == (lhs: TestRequestMetadata, rhs: TestRequestMetadata) -> Bool {
+    lhs === rhs
+  }
+}
+
+private struct TestNumericRequestMetadata: Codable, Equatable, Sendable {
+  let ids: [UInt64]
+
+  static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.ids.count == rhs.ids.count
+  }
 }
 
 private actor RequestCapture {
@@ -732,6 +743,51 @@ struct FoundationModelsAgentTests {
     #expect(response.content == "streamed")
     #expect(await capture.values.last == "streamed")
     #expect(response.run.events.last?.kind == .runCompleted)
+  }
+
+  @Test("Passes Codable request metadata to the native model", arguments: [false, true])
+  func requestMetadata(streaming: Bool) async throws {
+    let model = RecordedLanguageModel(steps: [.response(text: "result")])
+    let session = try AgentSession(model: model)
+    let metadata: FoundationModelsAgentRequestMetadata = [
+      "fixture": TestRequestMetadata(values: ["first", "second"])
+    ]
+
+    if streaming {
+      _ = try await session.respondStreaming(to: Prompt("Request"), metadata: metadata) { _ in }
+    } else {
+      _ = try await session.respond(to: "Request", metadata: metadata)
+    }
+
+    let transcript = try #require(model.recorder.capturedTranscripts().first)
+    guard case .prompt(let prompt) = transcript.history.last else {
+      Issue.record("Expected the native request transcript to end with its prompt.")
+      return
+    }
+    let content = try #require(prompt.metadata["fixture"])
+    #expect(try content.value([String].self, forProperty: "values") == ["first", "second"])
+  }
+
+  @Test("Rejects lossy numeric metadata before model attempts", arguments: [false, true])
+  func lossyRequestMetadata(streaming: Bool) async throws {
+    let model = RecordedLanguageModel(steps: [.response(text: "unused")])
+    let session = try AgentSession(model: model)
+    let metadata: FoundationModelsAgentRequestMetadata = [
+      "fixture": TestNumericRequestMetadata(ids: [.max])
+    ]
+
+    await #expect(throws: FoundationModelsAgentError.self) {
+      if streaming {
+        _ = try await session.respondStreaming(to: Prompt("Request"), metadata: metadata) { _ in }
+      } else {
+        _ = try await session.respond(to: "Request", metadata: metadata)
+      }
+    }
+
+    #expect(model.recorder.capturedTranscripts().isEmpty)
+    let run = try #require(await session.lastRun())
+    #expect(!run.events.contains { $0.kind == .modelAttemptStarted })
+    #expect(run.events.last?.kind == .runFailed)
   }
 
   @Test("Applies response timeout to streaming")
@@ -1577,49 +1633,41 @@ struct FoundationModelsAgentTests {
     #expect(try Data(contentsOf: currentURL) != Data("invalid".utf8))
   }
 
-  @Test("File checkpoints reject typed metadata instead of silently erasing its type")
-  func fileCheckpointRejectsLossyMetadata() async throws {
+  @Test("Default file checkpoints preserve native provider metadata")
+  func fileCheckpointPreservesNativeMetadata() async throws {
     let directory = FileManager.default.temporaryDirectory
       .appending(path: UUID().uuidString, directoryHint: .isDirectory)
     defer { try? FileManager.default.removeItem(at: directory) }
     let store = FileCheckpointStore(directory: directory)
+    let replayRecord = #"{"blocks":[{"type":"text","text":"original response"}]}"#
     let checkpoint = FoundationModelsAgentCheckpoint(
       compatibilityRevision: "revision",
       transcript: Transcript(entries: [
         .prompt(
           .init(
             metadata: ["provider_flag": true],
-            segments: [.text(.init(content: "typed metadata"))]
+            segments: [.text(.init(content: "request"))]
           )
-        )
+        ),
+        .response(
+          .init(
+            metadata: ["claude.content": GeneratedContent(replayRecord)],
+            segments: [.text(.init(content: "original response"))]
+          )
+        ),
       ])
     )
 
-    await #expect(throws: FoundationModelsAgentCheckpointStoreError.self) {
-      try await store.saveCheckpoint(checkpoint, for: "lossy")
+    try await store.saveCheckpoint(checkpoint, for: "provider")
+    let restored = try #require(await store.loadCheckpoint(for: "provider"))
+    guard case .prompt(let prompt) = restored.transcript.history.first,
+      case .response(let response) = restored.transcript.history.last
+    else {
+      Issue.record("Expected a saved prompt and response.")
+      return
     }
-  }
-
-  @Test("File checkpoints reject custom segments without a rehydration codec")
-  func fileCheckpointRejectsCustomSegments() async throws {
-    let directory = FileManager.default.temporaryDirectory
-      .appending(path: UUID().uuidString, directoryHint: .isDirectory)
-    defer { try? FileManager.default.removeItem(at: directory) }
-    let store = FileCheckpointStore(directory: directory)
-    let custom = TestCustomSegment(
-      id: "video",
-      content: .init(value: "provider-specific")
-    )
-    let checkpoint = FoundationModelsAgentCheckpoint(
-      compatibilityRevision: "revision",
-      transcript: Transcript(entries: [
-        .prompt(.init(segments: [.custom(custom)]))
-      ])
-    )
-
-    await #expect(throws: FoundationModelsAgentCheckpointStoreError.self) {
-      try await store.saveCheckpoint(checkpoint, for: "custom")
-    }
+    #expect(try prompt.metadata["provider_flag"]?.value(Bool.self) == true)
+    #expect(try response.metadata["claude.content"]?.value(String.self) == replayRecord)
   }
 
   @Test("Checkpoint failures are recorded without turning a completed side effect into a retry")

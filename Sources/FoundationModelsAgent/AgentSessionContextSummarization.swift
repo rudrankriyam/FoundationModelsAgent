@@ -44,7 +44,7 @@ extension AgentSessionContextOverflowPolicy {
           instructions: instructions ?? Self.defaultSummarizationInstructions
         )
         let boundary = "transcript-\(UUID().uuidString.lowercased())"
-        let renderedHistory = sourceRedactionPolicy.redact(Self.render(history))
+        let renderedHistory = sourceRedactionPolicy.redact(try Self.render(history))
         let response = try await summarySession.respond(
           to: """
             Compress the completed conversation between the boundary lines into a \
@@ -112,12 +112,18 @@ extension AgentSessionContextOverflowPolicy {
     }
   }
 
-  private static func render(_ history: [Transcript.Entry]) -> String {
-    history.compactMap(Self.render).joined(separator: "\n")
+  private static func render(_ history: [Transcript.Entry]) throws -> String {
+    try history.compactMap(Self.render).joined(separator: "\n")
   }
 
-  private static func render(_ entry: Transcript.Entry) -> String? {
-    switch entry {
+  private static func render(_ entry: Transcript.Entry) throws -> String? {
+    if case .response(let response) = entry,
+      TranscriptReplayMetadata.hasOpaqueResponseBlocks(in: response.metadata)
+    {
+      throw FoundationModelsAgentError.invalidContextTransform(
+        "Automatic summarization cannot preserve opaque provider tool evidence.")
+    }
+    return switch entry {
     case .prompt(let prompt):
       "User: \(render(prompt.segments))"
     case .response(let response):
@@ -131,7 +137,7 @@ extension AgentSessionContextOverflowPolicy {
       nil
     case .instructions:
       nil
-    @unknown default:
+    default:
       nil
     }
   }
@@ -144,9 +150,7 @@ extension AgentSessionContextOverflowPolicy {
       case .structure(let structure):
         structure.description
       case .attachment(let attachment):
-        attachment.label.map { "[image attachment: \($0)]" } ?? "[image attachment]"
-      case .custom(let custom):
-        custom.description
+        attachment.label.map { "[attachment: \($0)]" } ?? "[attachment]"
       @unknown default:
         "[unknown transcript segment]"
       }

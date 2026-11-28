@@ -114,6 +114,7 @@ public struct FoundationModelsAgentTrajectory: Codable, Equatable, Sendable {
       case unsupportedAttachment
       case unsupportedCustomSegment
       case unsupportedTranscriptEntry
+      case unsupportedTranscriptMetadata
       case unsupportedTranscriptSegment
       case transcriptWithoutEvidence
       case unresolvedToolCall
@@ -312,7 +313,7 @@ public struct FoundationModelsAgentTrajectory: Codable, Equatable, Sendable {
   /// Builds a stable trajectory from Apple's native transcript and optional audited run evidence.
   ///
   /// Tool calls retain their native order and are parented to the native `ToolCalls` entry.
-  /// Outputs are parented to their matching call ID. Unsupported attachment and custom segments
+  /// Outputs are parented to their matching call ID. Unsupported attachments and segments
   /// remain explicit issues instead of being silently flattened or discarded.
   public init(
     transcript: Transcript,
@@ -523,11 +524,13 @@ extension FoundationModelsAgentTrajectory {
 
         case .response(let response):
           appendEntry(id: response.id, kind: .response, segments: response.segments)
+          recordOmittedReplayMetadata(response.metadata, entryID: response.id)
 
         case .reasoning(let reasoning):
           appendEntry(id: reasoning.id, kind: .reasoning, segments: reasoning.segments)
+          recordOmittedReplayMetadata(reasoning.metadata, entryID: reasoning.id)
 
-        @unknown default:
+        default:
           issues.append(
             Issue(
               kind: .unsupportedTranscriptEntry,
@@ -561,6 +564,7 @@ extension FoundationModelsAgentTrajectory {
     }
 
     mutating func append(call: Transcript.ToolCall, parentID: String) {
+      recordOmittedReplayMetadata(call.metadata, entryID: call.id)
       if callNamesByID[call.id] == nil {
         callNamesByID[call.id] = call.toolName
       } else {
@@ -613,6 +617,19 @@ extension FoundationModelsAgentTrajectory {
       if callStepIndicesByID[call.id] == nil {
         callStepIndicesByID[call.id] = index
       }
+    }
+
+    private mutating func recordOmittedReplayMetadata(
+      _ metadata: [String: GeneratedContent], entryID: String
+    ) {
+      guard TranscriptReplayMetadata.record(in: metadata) != nil else { return }
+      issues.append(
+        Issue(
+          kind: .unsupportedTranscriptMetadata,
+          entryID: entryID,
+          detail: "The exporter omits provider replay metadata and any evidence stored in it."
+        )
+      )
     }
 
     mutating func append(output: Transcript.ToolOutput) {
@@ -705,22 +722,6 @@ extension FoundationModelsAgentTrajectory {
             id: attachment.id,
             kind: .unsupportedAttachment,
             unsupportedType: "FoundationModels.Transcript.Attachment"
-          )
-
-        case .custom(let custom):
-          let typeName = String(reflecting: Swift.type(of: custom))
-          issues.append(
-            Issue(
-              kind: .unsupportedCustomSegment,
-              entryID: entryID,
-              detail:
-                "A custom segment of type '\(typeName)' requires provider-specific export."
-            )
-          )
-          return Segment(
-            id: custom.id,
-            kind: .unsupportedCustom,
-            unsupportedType: typeName
           )
 
         @unknown default:

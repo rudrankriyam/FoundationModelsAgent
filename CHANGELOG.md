@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- Restored compatibility with current Xcode 27 SDKs. Agent request metadata
+  still accepts Codable values.
+- Breaking change for dynamic-profile tool authorizers. Authorization request
+  metadata now uses `[String: GeneratedContent]`. Read individual values with
+  `GeneratedContent.value(_:)`.
+- Updated the optional provider traits to released versions. The Gemini helper
+  now accepts only the Firebase client and model name, matching Firebase's
+  released Foundation Models API.
+- Default checkpoints preserve native provider metadata. History transforms
+  and custom retention reject stale Claude replay records. Automatic summaries
+  refuse opaque Claude tool evidence, and trajectory export marks omitted
+  replay records without exposing their contents.
+
+## 0.5.0 - 2026-07-31
+
 - Renamed the primary runtime APIs to `AgentSession`, `AgentSessionPlugin`, and
   `AgentSessionMode`. This is a source-breaking change with no compatibility
   aliases.

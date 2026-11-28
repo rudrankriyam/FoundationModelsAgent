@@ -80,6 +80,7 @@ public enum FoundationModelsAgentProviderFeatures {
 
 #if FOUNDATIONMODELSAGENT_GEMINI
   import FirebaseAILogic
+  import GeminiLanguageModel
 
   /// Firebase AI Logic's first-party Gemini Foundation Models implementation.
   public typealias GoogleGeminiLanguageModel = GeminiLanguageModel
@@ -88,19 +89,9 @@ public enum FoundationModelsAgentProviderFeatures {
   extension FoundationModelsAgentProviderModels {
     public static func gemini(
       using client: FirebaseAIClient,
-      name: String,
-      safetySettings: [SafetySetting]? = nil,
-      options: GeminiGenerationOptions? = nil,
-      serverTools: [any GeminiTool]? = nil,
-      requestOptions: RequestOptions = RequestOptions()
+      name: String
     ) -> GoogleGeminiLanguageModel {
-      client.geminiLanguageModel(
-        name: name,
-        safetySettings: safetySettings,
-        options: options,
-        serverTools: serverTools,
-        requestOptions: requestOptions
-      )
+      client.geminiLanguageModel(name: name)
     }
   }
 #endif

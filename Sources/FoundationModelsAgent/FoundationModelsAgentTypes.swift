@@ -1,7 +1,7 @@
 import Foundation
 import FoundationModels
 
-/// Metadata accepted by Foundation Models for a single generation request.
+/// Codable request metadata that AgentSession converts to native generated content.
 public typealias FoundationModelsAgentRequestMetadata = [String: any Sendable & Codable & Equatable]
 
 public enum FoundationModelsAgentError: Error, LocalizedError, Sendable {
@@ -22,6 +22,7 @@ public enum FoundationModelsAgentError: Error, LocalizedError, Sendable {
   case concurrentOperation
   case unsafeRetryConfiguration(String)
   case noActiveRun
+  case requestMetadataCannotRoundTrip
   case unsupportedCheckpointVersion(Int)
   case checkpointCompatibilityMismatch(expected: String, actual: String)
   case responseTimedOut
@@ -74,6 +75,8 @@ public enum FoundationModelsAgentError: Error, LocalizedError, Sendable {
       "Unsafe retry configuration: \(reason)"
     case .noActiveRun:
       "A governed tool was called without an active FoundationModelsAgent run."
+    case .requestMetadataCannotRoundTrip:
+      "Request metadata changed when converted to Foundation Models generated content."
     case .unsupportedCheckpointVersion(let version):
       "Checkpoint format version \(version) is unsupported."
     case .checkpointCompatibilityMismatch(let expected, let actual):
