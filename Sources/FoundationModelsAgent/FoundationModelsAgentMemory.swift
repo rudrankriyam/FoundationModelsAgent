@@ -182,6 +182,13 @@ public actor FileCheckpointStore: FoundationModelsAgentCheckpointStore {
       case .reasoning(let reasoning):
         try validate(segments: reasoning.segments, entryID: reasoning.id)
       default:
+        #if canImport(FoundationModels, _version: 2.1)
+          if #available(iOS 27.2, macOS 27.2, visionOS 27.2, watchOS 27.2, tvOS 27.2, *),
+            case .data = entry
+          {
+            continue
+          }
+        #endif
         throw FoundationModelsAgentCheckpointStoreError.unsupportedTranscriptEntry
       }
     }

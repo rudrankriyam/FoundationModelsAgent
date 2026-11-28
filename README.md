@@ -595,7 +595,9 @@ Important Foundation Models persistence behavior in Xcode 27:
   are not part of a transcript and must be reinjected.
 
 `FileCheckpointStore` writes native `GeneratedContent` metadata with the
-transcript and rejects unrecognized entry types by default. Use
+transcript and rejects unrecognized entry types by default. On OS versions
+that support portable data entries, the default store also preserves their
+bytes, content type, and metadata. Use
 `.allowFoundationModelsTypeErasure` when your app and its provider can restore
 unrecognized entries using Foundation Models' Codable format.
 
