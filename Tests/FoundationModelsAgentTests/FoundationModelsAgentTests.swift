@@ -780,6 +780,32 @@ struct FoundationModelsAgentTests {
     #expect(try await session.respond(to: "Next").content == "next")
   }
 
+  @Test(
+    "Cancellation while deciding to retry prevents another model request", arguments: [false, true])
+  func cancellationBeforeRetryInvocation(streaming: Bool) async throws {
+    let retry = try FoundationModelsAgentRetryPolicy(maximumAttempts: 2) { _ in
+      withUnsafeCurrentTask { $0?.cancel() }
+      return true
+    }
+    let model = RecordedLanguageModel(steps: [
+      .failure("retryable fixture"),
+      .response(text: "next"),
+    ])
+    let session = try AgentSession(model: model, configuration: .init(retryPolicy: retry))
+    let run = Task {
+      if streaming {
+        return try await session.respondStreaming(to: Prompt("Cancel")) { _ in }
+      }
+      return try await session.respond(to: "Cancel")
+    }
+
+    await #expect(throws: (any Error).self) {
+      _ = try await run.value
+    }
+    #expect(model.recorder.capturedTranscripts().count == 1)
+    #expect(try await session.respond(to: "Next").content == "next")
+  }
+
   @Test("Retries a stream only before its first partial response")
   func streamingRetryBeforePartial() async throws {
     let retry = try FoundationModelsAgentRetryPolicy(maximumAttempts: 2) { _ in true }
