@@ -5,6 +5,7 @@ import FoundationModels
 import FoundationModelsAgent
 import FoundationModelsAgentTestSupport
 import Testing
+import UniformTypeIdentifiers
 
 @Generable
 private struct TestAnswer: Sendable {
@@ -1727,6 +1728,36 @@ struct FoundationModelsAgentTests {
     #expect(try prompt.metadata["provider_flag"]?.value(Bool.self) == true)
     #expect(try response.metadata["claude.content"]?.value(String.self) == replayRecord)
   }
+
+  #if canImport(FoundationModels, _version: 2.1)
+    @available(iOS 27.2, macOS 27.2, visionOS 27.2, *)
+    @Test("Strict file checkpoints round-trip portable data entries")
+    func fileCheckpointPreservesPortableDataEntry() async throws {
+      let directory = FileManager.default.temporaryDirectory
+        .appending(path: UUID().uuidString, directoryHint: .isDirectory)
+      defer { try? FileManager.default.removeItem(at: directory) }
+      let store = FileCheckpointStore(directory: directory)
+      let payload = Data([0, 42, 255])
+      let entry = Transcript.DataEntry(
+        id: "portable-data", contentType: .data, content: payload,
+        metadata: GeneratedContent(properties: ["source": "fixture"])
+      )
+      let checkpoint = FoundationModelsAgentCheckpoint(
+        compatibilityRevision: "revision", transcript: Transcript(entries: [.data(entry)])
+      )
+
+      try await store.saveCheckpoint(checkpoint, for: "data")
+      let restored = try #require(await store.loadCheckpoint(for: "data"))
+      guard case .data(let restoredEntry) = restored.transcript.first else {
+        Issue.record("Expected a restored data entry.")
+        return
+      }
+      #expect(restoredEntry.id == entry.id)
+      #expect(restoredEntry.contentType == .data)
+      #expect(restoredEntry.content == payload)
+      #expect(try restoredEntry.metadata.value(String.self, forProperty: "source") == "fixture")
+    }
+  #endif
 
   @Test("Checkpoint failures are recorded without turning a completed side effect into a retry")
   func checkpointFailureRecordsAndContinues() async throws {

@@ -17,6 +17,8 @@
   and custom retention reject stale Claude replay records. Automatic summaries
   refuse opaque Claude tool evidence, and trajectory export marks omitted
   replay records without exposing their contents.
+- Default file checkpoints preserve portable native transcript data entries on
+  iOS, macOS, and visionOS 27.2 or later.
 
 ## 0.5.0 - 2026-07-31
 
