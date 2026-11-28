@@ -1331,7 +1331,9 @@ public actor AgentSession {
         let startedToolInvocation = await toolRuntime.hasStartedToolInvocation(runID: runID)
         let mayRetryAfterTools =
           !startedToolInvocation || configuration.allowsRetryAfterToolInvocation
-        guard attempt < retryPolicy.maximumAttempts,
+        guard !Task.isCancelled,
+          !(error is CancellationError),
+          attempt < retryPolicy.maximumAttempts,
           mayRetryAfterTools,
           retryPolicy.shouldRetry(error)
         else {
@@ -1596,7 +1598,9 @@ public actor AgentSession {
         )
         let mayRetryAfterTools =
           !startedToolInvocation || configuration.allowsRetryAfterToolInvocation
-        guard attempt < retryPolicy.maximumAttempts,
+        guard !Task.isCancelled,
+          !(error is CancellationError),
+          attempt < retryPolicy.maximumAttempts,
           !emittedSnapshot,
           mayRetryAfterTools,
           retryPolicy.shouldRetry(error)

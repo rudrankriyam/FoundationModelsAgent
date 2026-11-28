@@ -748,6 +748,38 @@ struct FoundationModelsAgentTests {
     }
   }
 
+  @Test("Cancelling a run stops retries despite a permissive classifier", arguments: [false, true])
+  func cancelledRunDoesNotRetry(streaming: Bool) async throws {
+    let retry = try FoundationModelsAgentRetryPolicy(maximumAttempts: 2) { _ in true }
+    let model = RecordedLanguageModel(steps: [
+      .delayedResponse(text: "cancelled", delay: .seconds(30)),
+      .response(text: "next"),
+    ])
+    let session = try AgentSession(model: model, configuration: .init(retryPolicy: retry))
+    let run = Task {
+      if streaming {
+        return try await session.respondStreaming(to: Prompt("Cancel")) { _ in }
+      }
+      return try await session.respond(to: "Cancel")
+    }
+    defer { run.cancel() }
+    let deadline = ContinuousClock.now + .seconds(5)
+    while model.recorder.capturedTranscripts().isEmpty, ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(1))
+    }
+    try #require(model.recorder.capturedTranscripts().count == 1)
+    run.cancel()
+
+    await #expect(throws: (any Error).self) {
+      _ = try await run.value
+    }
+    let cancelledRun = try #require(await session.lastRun())
+    #expect(cancelledRun.events.last?.kind == .runCancelled)
+    #expect(!cancelledRun.events.contains { $0.kind == .modelRetryScheduled })
+    #expect(model.recorder.capturedTranscripts().count == 1)
+    #expect(try await session.respond(to: "Next").content == "next")
+  }
+
   @Test("Retries a stream only before its first partial response")
   func streamingRetryBeforePartial() async throws {
     let retry = try FoundationModelsAgentRetryPolicy(maximumAttempts: 2) { _ in true }
