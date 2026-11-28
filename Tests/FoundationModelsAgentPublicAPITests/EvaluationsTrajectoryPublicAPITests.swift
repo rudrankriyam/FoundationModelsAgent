@@ -5,15 +5,6 @@ import Testing
 
 private let trajectoryDate = Date(timeIntervalSince1970: 1_800_100_000)
 
-private struct PublicOpaqueSegment: Transcript.CustomSegment {
-  struct Content: Codable, Equatable, Sendable {
-    let value: String
-  }
-
-  let id: String
-  let content: Content
-}
-
 @Suite("Evaluation trajectory public API consumer")
 struct EvaluationsTrajectoryPublicAPITests {
   @Test("Verified evidence graph preserves child, task, routing, and context relationships")
@@ -93,10 +84,10 @@ struct EvaluationsTrajectoryPublicAPITests {
           toolName: "lookup",
           segments: [
             .text(.init(id: "orphan-output", content: "orphan")),
-            .custom(
-              PublicOpaqueSegment(
+            .attachment(
+              .init(
                 id: "opaque-output",
-                content: .init(value: "provider-owned")
+                content: .image(.init(imageURL: URL(fileURLWithPath: "/fixture.png")))
               )
             ),
           ]
@@ -121,7 +112,7 @@ struct EvaluationsTrajectoryPublicAPITests {
     #expect(child.issues.map(\.kind).contains(.duplicateToolCallID))
     #expect(child.issues.map(\.kind).contains(.ambiguousToolOutputLinkage))
     #expect(child.issues.map(\.kind).contains(.orphanedToolOutput))
-    #expect(child.issues.map(\.kind).contains(.unsupportedCustomSegment))
+    #expect(child.issues.map(\.kind).contains(.unsupportedAttachment))
     #expect(
       child.issues.contains {
         $0.kind == .ambiguousToolOutcome && $0.entryID == "completed-call"

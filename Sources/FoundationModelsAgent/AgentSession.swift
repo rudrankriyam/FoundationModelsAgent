@@ -438,7 +438,7 @@ public actor AgentSession {
         to: $1,
         options: options,
         contextOptions: contextOptions,
-        metadata: metadata
+        metadata: $2
       )
     }
   }
@@ -456,7 +456,7 @@ public actor AgentSession {
       lineage: lineage,
       maximumToolCallsPerRun: maximumToolCalls
     ) {
-      try await $0.respond(to: $1)
+      try await $0.respond(to: $1, metadata: $2)
     }
   }
 
@@ -501,7 +501,7 @@ public actor AgentSession {
         generating: type,
         options: options,
         contextOptions: contextOptions,
-        metadata: metadata
+        metadata: $2
       )
     }
   }
@@ -549,7 +549,7 @@ public actor AgentSession {
         schema: schema,
         options: options,
         contextOptions: contextOptions,
-        metadata: metadata
+        metadata: $2
       )
     }
   }
@@ -591,12 +591,12 @@ public actor AgentSession {
       contextQuery: contextQuery,
       metadata: metadata,
       lineage: lineage
-    ) { session, preparedPrompt in
+    ) { session, preparedPrompt, nativeMetadata in
       session.streamResponse(
         to: preparedPrompt,
         options: options,
         contextOptions: contextOptions,
-        metadata: metadata
+        metadata: nativeMetadata
       )
     } onPartialResponse: { content, _ in
       await onPartialResponse(content)
@@ -642,13 +642,13 @@ public actor AgentSession {
       contextQuery: contextQuery,
       metadata: metadata,
       lineage: lineage
-    ) { session, preparedPrompt in
+    ) { session, preparedPrompt, nativeMetadata in
       session.streamResponse(
         to: preparedPrompt,
         generating: type,
         options: options,
         contextOptions: contextOptions,
-        metadata: metadata
+        metadata: nativeMetadata
       )
     } onPartialResponse: { content, _ in
       await onPartialResponse(content)
@@ -677,6 +677,24 @@ public actor AgentSession {
       lineage: lineage,
       onPartialResponse: onPartialResponse
     )
+  }
+
+  private static func nativeMetadata(_ metadata: FoundationModelsAgentRequestMetadata) throws
+    -> [String: GeneratedContent]
+  {
+    let encoder = JSONEncoder()
+    let decoder = JSONDecoder()
+    return try metadata.mapValues { value in
+      let encoded = try encoder.encode(value)
+      let content = try GeneratedContent(json: String(decoding: encoded, as: UTF8.self))
+      guard
+        try decoder.decode(RequestMetadataJSONValue.self, from: encoded)
+          == decoder.decode(RequestMetadataJSONValue.self, from: Data(content.jsonString.utf8))
+      else {
+        throw FoundationModelsAgentError.requestMetadataCannotRoundTrip
+      }
+      return content
+    }
   }
 
   private func resolveSession(runID: UUID? = nil) async throws -> LanguageModelSession {
@@ -753,7 +771,7 @@ public actor AgentSession {
     lineage suppliedLineage: AgentRunLineage?,
     maximumToolCallsPerRun: Int? = nil,
     _ operation:
-      @escaping @Sendable (LanguageModelSession, Prompt) async throws ->
+      @escaping @Sendable (LanguageModelSession, Prompt, [String: GeneratedContent]) async throws ->
       LanguageModelSession.Response<Content>
   ) async throws -> FoundationModelsAgentResponse<Content> {
     try acquireSessionLease()
@@ -798,6 +816,7 @@ public actor AgentSession {
     )
 
     do {
+      let nativeMetadata = try Self.nativeMetadata(metadata)
       pluginContext = try await preparePlugins(
         runID: runID,
         prompt: prompt,
@@ -818,7 +837,7 @@ public actor AgentSession {
         try await responseWithRetry(
           session: runContext.session,
           runID: runID,
-          operation: { try await operation($0, preparedPrompt) }
+          operation: { try await operation($0, preparedPrompt, nativeMetadata) }
         )
       }
       let usage = FoundationModelsAgentUsage(nativeResponse.usage)
@@ -1199,6 +1218,8 @@ public actor AgentSession {
       throw FoundationModelsAgentError.invalidContextTransform(
         "The affected history range must cover every rewritten entry.")
     }
+
+    try TranscriptReplayMetadata.validateRewrite(from: originalHistory, to: transformedHistory)
   }
 
   private func validateCompleteHistory(
@@ -1238,7 +1259,7 @@ public actor AgentSession {
         }
       case .reasoning, .instructions:
         continue
-      @unknown default:
+      default:
         throw FoundationModelsAgentError.invalidContextTransform(
           "Transformed history contains an unknown transcript entry.")
       }
@@ -1362,7 +1383,7 @@ public actor AgentSession {
     metadata: FoundationModelsAgentRequestMetadata,
     lineage suppliedLineage: AgentRunLineage?,
     _ makeStream:
-      @escaping @Sendable (LanguageModelSession, Prompt) ->
+      @escaping @Sendable (LanguageModelSession, Prompt, [String: GeneratedContent]) ->
       LanguageModelSession.ResponseStream<Content>,
     onPartialResponse:
       @escaping @Sendable (Content.PartiallyGenerated, GeneratedContent) async -> Void
@@ -1406,6 +1427,7 @@ public actor AgentSession {
       maximumChildDepth: AgentSessionExecutionContext.current?.maximumChildDepth ?? .max
     )
     do {
+      let nativeMetadata = try Self.nativeMetadata(metadata)
       pluginContext = try await preparePlugins(
         runID: runID,
         prompt: prompt,
@@ -1426,7 +1448,7 @@ public actor AgentSession {
         try await streamWithRetry(
           session: runContext.session,
           runID: runID,
-          makeStream: { makeStream($0, preparedPrompt) },
+          makeStream: { makeStream($0, preparedPrompt, nativeMetadata) },
           onPartialResponse: onPartialResponse
         )
       }
@@ -2243,5 +2265,34 @@ private actor StreamAttemptState {
 
   func markSnapshotEmitted() {
     emittedSnapshot = true
+  }
+}
+
+private enum RequestMetadataJSONValue: Decodable, Equatable {
+  case null
+  case boolean(Bool)
+  case string(String)
+  case number(Decimal)
+  case extendedNumber(Double)
+  case array([Self])
+  case object([String: Self])
+
+  init(from decoder: any Decoder) throws {
+    let container = try decoder.singleValueContainer()
+    if container.decodeNil() {
+      self = .null
+    } else if let value = try? container.decode(Bool.self) {
+      self = .boolean(value)
+    } else if let value = try? container.decode(String.self) {
+      self = .string(value)
+    } else if let value = try? container.decode(Decimal.self) {
+      self = .number(value)
+    } else if let value = try? container.decode(Double.self) {
+      self = .extendedNumber(value)
+    } else if let value = try? container.decode([Self].self) {
+      self = .array(value)
+    } else {
+      self = .object(try container.decode([String: Self].self))
+    }
   }
 }

@@ -43,15 +43,15 @@ let package = Package(
   dependencies: [
     .package(
       url: "https://github.com/apple/foundation-models-utilities.git",
-      revision: "376ca60e61985369d5067bd3c575bdb6a13f0e1b"
+      exact: "1.1.0"
     ),
     .package(
       url: "https://github.com/anthropics/ClaudeForFoundationModels.git",
-      exact: "0.1.4"
+      exact: "0.2.3"
     ),
     .package(
       url: "https://github.com/firebase/firebase-ios-sdk.git",
-      revision: "e1aea87c02dba201ff119b1c18dae58a024ad0ca"
+      exact: "13.2.0"
     ),
   ],
   targets: [
