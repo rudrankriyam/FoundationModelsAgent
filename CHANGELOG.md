@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.0 - 2026-11-28
 
 - Cancelled responses stop before sending another model request, including
   cancellation during a retry decision. This applies to streaming and ordinary
