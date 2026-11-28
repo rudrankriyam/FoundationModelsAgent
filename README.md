@@ -41,7 +41,7 @@ Add FoundationModelsAgent with Swift Package Manager:
 dependencies: [
   .package(
     url: "https://github.com/rudrankriyam/FoundationModelsAgent.git",
-    from: "0.4.0"
+    from: "0.6.0"
   )
 ]
 ```
@@ -1082,7 +1082,7 @@ Enable one or more SwiftPM Traits on the FoundationModelsAgent dependency:
 ```swift
 .package(
   url: "https://github.com/rudrankriyam/FoundationModelsAgent.git",
-  from: "0.4.0",
+  from: "0.6.0",
   traits: ["AppleUtilities", "Claude"]
 )
 ```
