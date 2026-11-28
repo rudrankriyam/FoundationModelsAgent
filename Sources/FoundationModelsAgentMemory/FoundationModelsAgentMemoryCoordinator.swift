@@ -392,12 +392,17 @@ public actor FoundationModelsAgentMemoryCoordinator: AgentSessionPlugin {
         }
       case .response(let response):
         entryIDs.append(response.id)
-        let rendered = render(response.segments, assetReferences: &assets)
+        let rendered = render(
+          response.segments,
+          preservesReplayPlaceholders: TranscriptReplayMetadata.record(in: response.metadata)
+            != nil,
+          assetReferences: &assets
+        )
         if !rendered.isEmpty {
           lines.append("ASSISTANT:\n\(rendered)")
           capturedResponse = true
         }
-      @unknown default:
+      default:
         continue
       }
     }
@@ -423,11 +428,15 @@ public actor FoundationModelsAgentMemoryCoordinator: AgentSessionPlugin {
 
   private static func render(
     _ segments: [Transcript.Segment],
+    preservesReplayPlaceholders: Bool = false,
     assetReferences: inout [String]
   ) -> String {
     segments.compactMap { segment -> String? in
       switch segment {
       case .text(let text):
+        if preservesReplayPlaceholders, text.content.isEmpty {
+          return "[provider segment id=\(text.id)]"
+        }
         return text.content
       case .structure(let structure):
         return structure.content.jsonString
@@ -436,13 +445,11 @@ public actor FoundationModelsAgentMemoryCoordinator: AgentSessionPlugin {
         switch attachment.content {
         case .image(let image):
           reference = image.url?.absoluteString ?? "attachment:\(attachment.id)"
-        @unknown default:
+        default:
           reference = "attachment:\(attachment.id)"
         }
         assetReferences.append(reference)
         return "[asset id=\(attachment.id) reference=\(reference)]"
-      case .custom(let custom):
-        return "[custom segment id=\(custom.id)]"
       @unknown default:
         return nil
       }

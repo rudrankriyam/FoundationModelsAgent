@@ -116,7 +116,7 @@ private func transcriptText(_ transcript: Transcript) -> String {
       output.description
     case .reasoning:
       nil
-    @unknown default:
+    default:
       nil
     }
   }
@@ -125,7 +125,7 @@ private func transcriptText(_ transcript: Transcript) -> String {
 
 private func automaticSummaryMeasurer(contextSize: Int = 8) -> AgentSessionContextMeasurer {
   AgentSessionContextMeasurer { _, request in
-    let containsSummary = request.transcriptEntries.contains {
+    let summaryEntries = request.transcriptEntries.count {
       $0.id.hasPrefix("foundation-models-agent-summary-")
     }
     return AgentSessionContextTokenCounts(
@@ -134,7 +134,7 @@ private func automaticSummaryMeasurer(contextSize: Int = 8) -> AgentSessionConte
       tools: 0,
       prompt: 1,
       schema: 0,
-      transcript: containsSummary ? 2 : request.transcriptEntries.count * 4
+      transcript: summaryEntries + (request.transcriptEntries.count - summaryEntries) * 4
     )
   }
 }
@@ -383,11 +383,13 @@ struct AgentSessionContextBudgetTests {
   @Test("Automatic summarization uses a fresh model and preserves complete history")
   func automaticSummaryPreservesCompleteHistory() async throws {
     let summarizer = RecordedLanguageModel(steps: [
-      .response(text: "The user started a two-turn conversation.")
+      .response(text: "The user started a two-turn conversation."),
+      .response(text: "The user continued the conversation."),
     ])
     let mainModel = RecordedLanguageModel(steps: [
       .response(text: "first answer"),
       .response(text: "second answer"),
+      .response(text: "third answer"),
     ])
     let store = InMemoryCheckpointStore()
     let session = try AgentSession(
@@ -404,23 +406,25 @@ struct AgentSessionContextBudgetTests {
 
     _ = try await session.respond(to: "First question")
     let second = try await session.respond(to: "Second question")
+    let third = try await session.respond(to: "Third question")
 
     let summarizerRequests = summarizer.recorder.capturedTranscripts()
-    #expect(summarizerRequests.count == 1)
+    #expect(summarizerRequests.count == 2)
     let summarizerText = transcriptText(try #require(summarizerRequests.first))
     #expect(summarizerText.contains("First question"))
     #expect(summarizerText.contains("first answer"))
 
     let mainRequests = mainModel.recorder.capturedTranscripts()
-    #expect(mainRequests.count == 2)
+    #expect(mainRequests.count == 3)
     let compactedText = transcriptText(mainRequests[1])
     #expect(compactedText.contains("The user started a two-turn conversation."))
     #expect(compactedText.contains("Second question"))
     #expect(!compactedText.contains("First question"))
 
-    #expect(try await session.transcript().history.count == 4)
+    #expect(third.run.events.contains { $0.kind == .contextBudgetTransformed })
+    #expect(try await session.transcript().history.count == 6)
     let checkpoint = try #require(await store.loadCheckpoint(for: "default"))
-    #expect(checkpoint.transcript.history.count == 4)
+    #expect(checkpoint.transcript.history.count == 6)
     let event = try #require(
       second.run.events.first { $0.kind == .contextBudgetTransformed })
     #expect(event.attributes["before_total_input_tokens"] == "9")
@@ -463,6 +467,41 @@ struct AgentSessionContextBudgetTests {
     let rendered = transcriptText(request)
     #expect(rendered.contains("budget_tool"))
     #expect(rendered.contains("question"))
+  }
+
+  @Test("Automatic summarization refuses opaque provider tool evidence before inference")
+  func automaticSummaryRejectsOpaqueProviderEvidence() async throws {
+    let summarizer = RecordedLanguageModel(steps: [.response(text: "unused")])
+    guard
+      case .transform(let transform) = AgentSessionContextOverflowPolicy.summarize(
+        using: summarizer, authoritativeTranscriptPolicy: .replace
+      )
+    else {
+      Issue.record("Expected a history transform.")
+      return
+    }
+    let replayRecord = #"""
+      {"turn":"fixture","blocks":[{"at":1,"block":{"type":"web_search_tool_result"}}]}
+      """#
+    let request = AgentSessionContextTransformRequest(
+      transcript: Transcript(entries: [
+        .prompt(.init(segments: [.text(.init(content: "Search"))])),
+        .response(
+          .init(
+            metadata: ["claude.content": replayRecord],
+            segments: [.text(.init(content: "Answer"))]
+          )
+        ),
+      ]),
+      prompt: Prompt("Continue"),
+      schema: nil,
+      counts: .init(contextSize: 3, instructions: 0, tools: 0, prompt: 1, schema: 0, transcript: 3),
+      usableInputTokens: 3
+    )
+    await #expect(throws: FoundationModelsAgentError.self) {
+      _ = try await transform.transform(request)
+    }
+    #expect(summarizer.recorder.capturedTranscripts().isEmpty)
   }
 
   @Test("Automatic summarization can redact its source before model disclosure")
@@ -752,6 +791,74 @@ struct AgentSessionContextBudgetTests {
     #expect(event.attributes["provenance"] == "deliberate no-op")
   }
 
+  @Test("Rejects stale metadata on rewritten model responses", arguments: [false, true])
+  func rewrittenResponseMetadata(retainMetadata: Bool) async throws {
+    let store = InMemoryCheckpointStore()
+    await store.saveCheckpoint(
+      FoundationModelsAgentCheckpoint(
+        compatibilityRevision: "fixture",
+        transcript: Transcript(entries: [
+          .prompt(.init(segments: [.text(.init(content: "Question"))])),
+          .response(
+            .init(
+              metadata: ["claude.content": GeneratedContent("original response")],
+              segments: [.text(.init(content: "original response"))]
+            )
+          ),
+        ])
+      ),
+      for: "default"
+    )
+    let transform = AgentSessionContextTransform(identifier: "rewrite-response") { request in
+      var transcript = request.transcript
+      let history = Array(transcript.history)
+      guard case .response(let response) = history.last else {
+        throw FoundationModelsAgentError.invalidContextTransform("Expected a fixture response.")
+      }
+      let rewritten = Transcript.Response(
+        metadata: retainMetadata ? response.metadata : [:],
+        segments: [.text(.init(content: "redacted"))]
+      )
+      transcript.history = [history[0], .response(rewritten)]
+      return AgentSessionContextTransformResult(
+        transcript: transcript,
+        affectedHistoryRange: 1..<history.count,
+        provenance: "redact response"
+      )
+    }
+    let model = RecordedLanguageModel(steps: [.response(text: "next")])
+    let session = try AgentSession(
+      model: model,
+      configuration: .init(
+        contextBudget: .init(reservedResponseTokens: 0, overflowPolicy: .transform(transform))
+      ),
+      contextMeasurer: AgentSessionContextMeasurer { _, request in
+        let history = transcriptText(Transcript(entries: request.transcriptEntries))
+        return AgentSessionContextTokenCounts(
+          contextSize: 3,
+          instructions: 0,
+          tools: 0,
+          prompt: 1,
+          schema: 0,
+          transcript: history.contains("original response") ? 3 : 1
+        )
+      },
+      checkpointStore: store,
+      requiresMatchingToolset: false
+    )
+
+    if retainMetadata {
+      await #expect(throws: FoundationModelsAgentError.self) {
+        _ = try await session.respond(to: "Continue")
+      }
+      #expect(model.recorder.capturedTranscripts().isEmpty)
+    } else {
+      #expect(try await session.respond(to: "Continue").content == "next")
+      let native = try #require(model.recorder.capturedTranscripts().first)
+      #expect(transcriptText(native).contains("redacted"))
+    }
+  }
+
   @Test("Rejects a transform that orphans a tool output")
   func orphanedToolTurnPrevention() async throws {
     let transform = AgentSessionContextTransform(identifier: "orphan-output") { request in
@@ -801,6 +908,45 @@ struct AgentSessionContextBudgetTests {
     }
 
     #expect(model.recorder.capturedTranscripts().count == 1)
+  }
+
+  @Test("Custom retention refuses rewritten or reordered provider records")
+  func customRetentionRejectsStaleReplayMetadata() async throws {
+    let call = Transcript.ToolCall(
+      id: "tool-call",
+      metadata: ["claude.content": "opaque tool call"],
+      toolName: "lookup",
+      arguments: GeneratedContent(properties: ["query": "original"])
+    )
+    let reasoning = Transcript.Reasoning(
+      metadata: ["claude.content": "opaque reasoning"],
+      segments: [.text(.init(content: "original"))]
+    )
+    let otherCall = Transcript.ToolCall(
+      id: "other-call",
+      metadata: ["claude.content": "opaque other tool call"],
+      toolName: "lookup",
+      arguments: GeneratedContent(properties: ["query": "other"])
+    )
+    let original = Transcript(entries: [
+      .toolCalls(.init([call, otherCall])), .reasoning(reasoning),
+    ])
+
+    var rewrittenCall = call
+    rewrittenCall.arguments = GeneratedContent(properties: ["query": "redacted"])
+    var rewrittenReasoning = reasoning
+    rewrittenReasoning.segments = [.text(.init(content: "redacted"))]
+
+    for replacement in [
+      Transcript(entries: [.toolCalls(.init([rewrittenCall, otherCall])), .reasoning(reasoning)]),
+      Transcript(entries: [.toolCalls(.init([call, otherCall])), .reasoning(rewrittenReasoning)]),
+      Transcript(entries: [.toolCalls(.init([otherCall, call])), .reasoning(reasoning)]),
+    ] {
+      let retention = FoundationModelsAgentTranscriptRetention.custom { _ in replacement }
+      await #expect(throws: FoundationModelsAgentError.self) {
+        _ = try await retention.prepareForPersistence(original)
+      }
+    }
   }
 
   @Test("Rejects context budgeting for an opaque dynamic profile")

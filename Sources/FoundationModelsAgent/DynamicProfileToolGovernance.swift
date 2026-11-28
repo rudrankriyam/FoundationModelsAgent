@@ -18,14 +18,14 @@
     public let manifest: FoundationModelsAgentToolManifest
     public let arguments: GeneratedContent
     public let canonicalArgumentsJSON: String
-    public let metadata: FoundationModelsAgentRequestMetadata
+    public let metadata: [String: GeneratedContent]
 
     public init(
       nativeCallID: String,
       manifest: FoundationModelsAgentToolManifest,
       arguments: GeneratedContent,
       canonicalArgumentsJSON: String,
-      metadata: FoundationModelsAgentRequestMetadata
+      metadata: [String: GeneratedContent]
     ) {
       self.nativeCallID = nativeCallID
       self.manifest = manifest

@@ -112,6 +112,40 @@ private actor FlushCompletionProbe {
 
 @Suite("FoundationModelsAgent memory native-session integration")
 struct FoundationModelsAgentMemoryIntegrationTests {
+  @Test("Memory retains opaque provider tool identifiers without copying replay payloads")
+  func capturesOpaqueProviderToolIdentifiers() async throws {
+    let scope = try FoundationModelsAgentMemoryScope(
+      applicationID: "com.example.integration", userID: "user", agentID: "assistant"
+    )
+    let store = InMemoryFoundationModelsAgentMemoryStore()
+    let memory = FoundationModelsAgentMemoryCoordinator(
+      scope: scope, store: store, disclosurePolicy: .init(destination: .onDevice)
+    )
+    _ = try await memory.didComplete(
+      .init(
+        runID: UUID(),
+        contextQuery: nil,
+        metadata: [:],
+        rawContent: GeneratedContent("Answer"),
+        transcriptEntries: [
+          .response(
+            .init(
+              metadata: ["claude.content": "opaque-provider-payload"],
+              segments: [
+                .text(.init(id: "server-tool-id", content: "")), .text(.init(content: "Answer")),
+              ]
+            )
+          )
+        ],
+        usage: .init(inputTokens: 1, cachedInputTokens: 0, outputTokens: 1, reasoningTokens: 0),
+        mode: .explicitModel
+      )
+    )
+    let episode = try #require(await store.records(in: scope).first)
+    #expect(episode.content.contains("[provider segment id=server-tool-id]"))
+    #expect(!episode.content.contains("opaque-provider-payload"))
+  }
+
   @Test("Search-tool evidence is excluded from captured episodes")
   func noMemoryOfMemoryRecursion() async throws {
     let scope = try FoundationModelsAgentMemoryScope(

@@ -489,8 +489,9 @@ let response = try await agent.respond(
 print(response.content.summary)
 ```
 
-Provider-defined `Transcript.CustomSegment` values can carry modalities such as
-audio or video without FoundationModelsAgent needing to understand or convert them.
+On iOS, macOS, and visionOS 27.2 or later, native data attachments let
+providers opt into additional modalities. Check the selected model's support
+before sending them.
 
 ## Govern native tools
 
@@ -588,17 +589,20 @@ Important Foundation Models persistence behavior in Xcode 27:
 
 - image attachments are encoded into the checkpoint and can make files large;
 - decoded images retain pixels but may lose the original URL;
-- custom segments retain data but decode through Foundation Models' erased
-  representation rather than their original concrete Swift type;
-- custom metadata values similarly lose concrete type identity;
+- request metadata reaches Foundation Models as `GeneratedContent`, which
+  retains its JSON value without concrete Swift type identity;
 - credentials, model configuration, tools, closures, and dynamic-profile state
   are not part of a transcript and must be reinjected.
 
-`FileCheckpointStore` rejects custom segments and typed metadata by default,
-because their concrete Swift types cannot be restored losslessly. Supply
-`.allowFoundationModelsTypeErasure` only when the provider explicitly supports
-the erased representation or your app rehydrates it. In-memory checkpoints do
-not cross a Codable boundary and preserve the concrete values.
+`FileCheckpointStore` writes native `GeneratedContent` metadata with the
+transcript and rejects unrecognized entry types by default. Use
+`.allowFoundationModelsTypeErasure` when your app and its provider can restore
+unrecognized entries using Foundation Models' Codable format.
+
+When a custom history or retention transform edits a provider response,
+reasoning entry, or tool call, clear or rebuild its replay metadata. Providers
+can use that metadata to replay the original content. Automatic text
+summarization rejects opaque Claude tool evidence it cannot represent.
 
 Encrypt sensitive checkpoint files at the application boundary. FoundationModelsAgent's
 plain file store is intentionally not presented as encrypted storage.
@@ -1087,14 +1091,14 @@ Available traits:
 | --- | --- | --- |
 | `AppleUtilities` | `apple/foundation-models-utilities` | `chatCompletions(...)` |
 | `Claude` | `anthropics/ClaudeForFoundationModels` | `claude(...)` |
-| `Gemini` | Firebase AI Logic WWDC preview | `gemini(using:name:)` |
+| `Gemini` | Firebase AI Logic | `gemini(using:name:)` |
 | `AllProviders` | All three | Enables every helper |
 
 | Provider | iOS 27 | macOS 27 | visionOS 27 |
 | --- | --- | --- | --- |
 | Apple utilities | Yes | Yes | Yes |
 | Claude | Yes | Yes | Yes |
-| Gemini WWDC preview | Yes | Yes | Not officially supported |
+| Firebase AI Logic | Yes | Yes | Not officially supported |
 
 Add `.product(name: "FoundationModelsAgentProviders", package: "FoundationModelsAgent")`, then:
 
@@ -1141,9 +1145,9 @@ for the required `GoogleService-Info.plist` and App Check configuration.
 Do not ship provider keys inside an app. Use a server relay or the provider's
 production authentication path.
 
-The Apple utility repository has no release tag yet and Firebase's adapter is a
-WWDC preview, so FoundationModelsAgent pins both to verified commits. SwiftPM Traits avoid
-compiling and linking disabled products. A clean SwiftPM 6.4 default resolution
+The provider traits use released Apple utilities, Claude, and Firebase AI Logic
+packages. SwiftPM Traits avoid compiling and linking disabled products. A clean
+SwiftPM 6.4 default resolution
 uses no external packages; the Gemini trait is intentionally opt-in because its
 current Firebase graph is exceptionally large.
 
