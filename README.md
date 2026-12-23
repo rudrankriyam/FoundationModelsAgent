@@ -1093,6 +1093,28 @@ typed value and audited run. Response timeouts apply to streaming. A failed
 stream may retry only before its first partial response and before any governed
 tool begins, preventing duplicate UI output or side effects.
 
+### Stopping a response
+
+Cancelling a response, or reaching `responseTimeout`, leaves the native session
+behind and continues on a new one with the finished turns, instructions, and
+tools. The next message therefore works even while the old request is still
+stopping. A tool that ignores cancellation keeps running in the background. Its
+late result does not reach the transcript, events, or checkpoint.
+
+- With the default `.revert` policy, the next message sees nothing of the
+  stopped turn: not its prompt, partial reply, or tool calls. A tool that
+  already ran keeps its effects.
+- With `.preserve`, the next message sees whatever the native transcript held
+  when the response stopped.
+- In profile mode the profile closure runs again, so state kept inside the
+  profile starts over, as it does after `reset()`.
+
+On macOS 27.0.1, a native `LanguageModelSession` reports `isResponding == false`
+as soon as its stream is cancelled, before it has finished cleaning up. A request
+sent to that same session at that moment can fail with "Session ended without
+producing a response" or disappear from its transcript. On macOS 27.3 it can
+fail with `concurrentRequests`. A new session avoids both.
+
 ## Provider Traits
 
 Every conforming `LanguageModel` already works with `AgentSession`. The
