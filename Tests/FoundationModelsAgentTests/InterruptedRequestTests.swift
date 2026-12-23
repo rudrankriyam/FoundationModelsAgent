@@ -78,9 +78,10 @@ struct InterruptedRequestTests {
       guard expires else { return try await Task.sleep(for: duration) }
       await model.state.waitForFirstRequest()
     }
-    try await FoundationModelsAgentTimeoutClock.$sleep.withValue(expireFirst) {
-      #expect(try await send("Retry", to: session, streaming: streaming) == "next")
+    let answer = try await FoundationModelsAgentTimeoutClock.$sleep.withValue(expireFirst) {
+      try await send("Retry", to: session, streaming: streaming)
     }
+    #expect(answer == "next")
     #expect(model.state.contexts.count == 2)
     let first = try #require(model.state.contexts.first ?? nil)
     let second = try #require(model.state.contexts.last ?? nil)
