@@ -303,9 +303,6 @@
       do {
         decision = try await configuration.authorizer.decision(for: request)
         try Task.checkCancellation()
-        guard AgentSessionExecutionContext.belongs(to: activeRunID) else {
-          throw CancellationError()
-        }
       } catch is CancellationError {
         await record(
           call: call,
@@ -328,6 +325,16 @@
       switch decision {
       case .allow:
         await record(call: call, manifest: manifest, kind: .profileToolAllowed)
+        guard AgentSessionExecutionContext.belongs(to: activeRunID) else {
+          await record(
+            call: call,
+            manifest: manifest,
+            kind: .profileToolApprovalFailed,
+            message: "The attempt ended before the approved tool could run.",
+            error: CancellationError()
+          )
+          throw CancellationError()
+        }
       case .deny(let reason):
         let error = DynamicProfileToolGovernanceError.denied(
           toolName: call.toolName,
@@ -346,7 +353,7 @@
       error: (any Error)? = nil
     ) async {
       guard let activeRunID, let recorder,
-        AgentSessionExecutionContext.belongs(to: activeRunID)
+        AgentSessionExecutionContext.isRun(activeRunID)
       else {
         return
       }

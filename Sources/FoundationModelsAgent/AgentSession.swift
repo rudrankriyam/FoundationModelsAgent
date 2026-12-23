@@ -254,6 +254,7 @@ public actor AgentSession {
                 "tool": call.toolName,
               ]
             )
+            try AgentSessionExecutionContext.checkAttempt(of: runID)
           }
           .onToolOutput { call, _ in
             guard let runID = await runtime.activeRunID() else { throw CancellationError() }
@@ -287,6 +288,7 @@ public actor AgentSession {
               "tool": call.toolName,
             ]
           )
+          try AgentSessionExecutionContext.checkAttempt(of: runID)
         }
         .onToolOutput { call, _ in
           guard let runID = await runtime.activeRunID() else { throw CancellationError() }

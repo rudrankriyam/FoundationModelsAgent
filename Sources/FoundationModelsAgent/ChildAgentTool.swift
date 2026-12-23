@@ -423,7 +423,17 @@ enum AgentSessionExecutionContext {
 
   /// False for a tool that an interrupted run or attempt left behind and that is still running.
   static func belongs(to runID: UUID?) -> Bool {
-    current.map { $0.lineage.runID.rawValue == runID && $0.attempt.isCurrent } ?? true
+    isRun(runID) && current?.attempt.isCurrent ?? true
+  }
+
+  static func isRun(_ runID: UUID?) -> Bool {
+    current.map { $0.lineage.runID.rawValue == runID } ?? true
+  }
+
+  /// Call this directly before a tool runs. Anything awaited in between can outlast the attempt.
+  static func checkAttempt(of runID: UUID) throws {
+    try Task.checkCancellation()
+    guard belongs(to: runID) else { throw CancellationError() }
   }
 
   static func withAttempt<Value>(

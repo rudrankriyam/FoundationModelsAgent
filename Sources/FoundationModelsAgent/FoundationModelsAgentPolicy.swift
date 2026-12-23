@@ -375,14 +375,14 @@ struct FoundationModelsAgentGovernedTool: Tool {
       if let timeout = configuration.executionTimeout {
         do {
           output = try await withFoundationModelsAgentTimeout(timeout) {
-            try Task.checkCancellation()
+            try AgentSessionExecutionContext.checkAttempt(of: runID)
             return try await base.call(arguments: arguments)
           }
         } catch is FoundationModelsAgentTimeoutMarker {
           throw FoundationModelsAgentError.toolExecutionTimedOut(toolName: name)
         }
       } else {
-        try Task.checkCancellation()
+        try AgentSessionExecutionContext.checkAttempt(of: runID)
         output = try await base.call(arguments: arguments)
       }
       let duration = started.duration(to: clock.now)
