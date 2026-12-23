@@ -116,6 +116,13 @@ whether the effect happened.
 Recovery runs only when the app calls `start()` or `resume()`. The package does
 not install a timer that wakes expired leases.
 
+`start()` throws `corruptedStore` when the file is damaged and leaves it
+untouched. The app can then call `startRecoveringReadableTasks()`, which copies
+the file aside, keeps every readable and consistent task, and reports what it
+dropped. If the file holds several copies of one task, none of them is kept or
+run. A task whose parent is lost becomes a root task. A file written by a newer
+version of the package is never treated as damaged.
+
 ## Side-effect protocol
 
 The execution factory must durably mark a mutation before making its external
@@ -174,11 +181,17 @@ to `critical`. This gives old work a deterministic path to execution.
 
 Each task carries maximum elapsed time, attempts, turns, tool calls, and tokens.
 The coordinator cancels cooperative execution when elapsed time expires.
+Elapsed time is time spent in attempts. Time in the queue or while the app is
+closed does not count, and an interrupted attempt ends at its last saved update.
 `markExecutingTool` consumes one tool-call unit. The factory must report native
 session usage with `recordUsage`; the scheduler cannot infer usage from an
 opaque caller-owned session. Turn and token limits are cooperative accounting:
 the model may spend them before the factory reports usage. The scheduler saves
 the observed overage, then fails the task.
+
+Settled tasks stay in the store until the app calls
+`removeSettledTasks(settledBefore:)`. A settled parent stays while any of its
+descendants does.
 
 ## Process runtime is not OS runtime
 
