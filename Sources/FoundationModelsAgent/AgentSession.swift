@@ -1330,6 +1330,7 @@ public actor AgentSession {
     let retryPolicy = configuration.retryPolicy
     var session = session
     for attempt in 1...retryPolicy.maximumAttempts {
+      let modelAttempt = AgentModelAttempt()
       await recorder.record(
         runID: runID,
         kind: .modelAttemptStarted,
@@ -1344,14 +1345,19 @@ public actor AgentSession {
           }
         }
         guard let timeout = configuration.responseTimeout else {
-          return try await respond().response
+          return try await AgentSessionExecutionContext.withAttempt(modelAttempt) {
+            try await respond()
+          }.response
         }
         do {
-          return try await withFoundationModelsAgentTimeout(timeout, operation: respond).response
+          return try await AgentSessionExecutionContext.withAttempt(modelAttempt) {
+            try await withFoundationModelsAgentTimeout(timeout, operation: respond)
+          }.response
         } catch is FoundationModelsAgentTimeoutMarker {
           throw FoundationModelsAgentError.responseTimedOut
         }
       } catch {
+        modelAttempt.end()
         await recorder.record(
           runID: runID,
           kind: .modelAttemptFailed,
@@ -1593,6 +1599,7 @@ public actor AgentSession {
     let retryPolicy = configuration.retryPolicy
     var session = session
     for attempt in 1...retryPolicy.maximumAttempts {
+      let modelAttempt = AgentModelAttempt()
       await recorder.record(
         runID: runID,
         kind: .modelAttemptStarted,
@@ -1621,14 +1628,19 @@ public actor AgentSession {
         }
 
         guard let timeout = configuration.responseTimeout else {
-          return try await consume().snapshot
+          return try await AgentSessionExecutionContext.withAttempt(modelAttempt) {
+            try await consume()
+          }.snapshot
         }
         do {
-          return try await withFoundationModelsAgentTimeout(timeout, operation: consume).snapshot
+          return try await AgentSessionExecutionContext.withAttempt(modelAttempt) {
+            try await withFoundationModelsAgentTimeout(timeout, operation: consume)
+          }.snapshot
         } catch is FoundationModelsAgentTimeoutMarker {
           throw FoundationModelsAgentError.responseTimedOut
         }
       } catch {
+        modelAttempt.end()
         let emittedSnapshot = await state.emittedSnapshot
         let startedToolInvocation = await toolRuntime.hasStartedToolInvocation(runID: runID)
         await recorder.record(

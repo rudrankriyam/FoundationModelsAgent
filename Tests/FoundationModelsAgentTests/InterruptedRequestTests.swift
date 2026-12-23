@@ -1,8 +1,9 @@
 import Foundation
 import FoundationModels
-import FoundationModelsAgent
 import Synchronization
 import Testing
+
+@testable import FoundationModelsAgent
 
 @Suite("Requests after an interruption")
 struct InterruptedRequestTests {
@@ -53,6 +54,69 @@ struct InterruptedRequestTests {
     )
     #expect(try await send("Retry", to: retrying, streaming: streaming) == "next")
     #expect(retryModel.state.promptTexts == [["Retry"], ["Retry"]])
+  }
+
+  @Test("Only the current attempt of a run can call a tool", arguments: [false, true])
+  func lateCallOfEarlierAttempt(streaming: Bool) async throws {
+    let model = LingeringModel()
+    defer { model.state.release() }
+    let session = try makeSession(
+      model,
+      usesProfile: false,
+      configuration: .init(
+        responseTimeout: .seconds(1),
+        retryPolicy: try .transient(maximumAttempts: 2, delay: .zero)
+      )
+    )
+    #expect(try await send("Retry", to: session, streaming: streaming) == "next")
+    #expect(model.state.contexts.count == 2)
+    let first = try #require(model.state.contexts.first ?? nil)
+    let second = try #require(model.state.contexts.last ?? nil)
+    let runID = first.lineage.runID.rawValue
+    #expect(second.lineage.runID.rawValue == runID)
+
+    let calls = Mutex(0)
+    let tool = CountedTool { calls.withLock { $0 += 1 } }
+    let recorder = FoundationModelsAgentEventRecorder(
+      observers: [],
+      redactionPolicy: .standard,
+      deliveryConfiguration: .default,
+      instrumentationConfiguration: .disabled
+    )
+    let runtime = FoundationModelsAgentToolRuntime(maximumCallsPerRun: nil)
+    let governed = FoundationModelsAgentGovernedTool(
+      base: FoundationModelsAgentAnyTool(tool),
+      manifest: try FoundationModelsAgentToolManifest(tool: tool),
+      configuration: .default,
+      runtime: runtime,
+      recorder: recorder
+    )
+    let profileGovernance = DynamicProfileToolGovernanceRuntime(
+      configuration: try .init(trusting: DynamicProfileToolRegistry(tools: [tool])))
+    await recorder.begin(lineage: first.lineage, message: "Run started.")
+    await runtime.begin(runID: runID)
+    await profileGovernance.begin(runID: runID, recorder: recorder)
+    let arguments = try GeneratedContent(json: #"{"value":"x"}"#)
+    let call = Transcript.ToolCall(id: "call_0", toolName: tool.name, arguments: arguments)
+
+    await AgentSessionExecutionContext.$current.withValue(first) {
+      await #expect(throws: FoundationModelsAgentError.self) {
+        try await governed.call(arguments: arguments)
+      }
+      await #expect(throws: FoundationModelsAgentError.self) {
+        try await profileGovernance.authorize(call)
+      }
+      #expect(await runtime.activeRunID() == nil)
+    }
+    #expect(calls.withLock { $0 } == 0)
+    #expect(await !runtime.hasStartedToolInvocation(runID: runID))
+    #expect(await recorder.events(for: runID).allSatisfy { $0.attributes["tool"] == nil })
+
+    try await AgentSessionExecutionContext.$current.withValue(second) {
+      _ = try await governed.call(arguments: arguments)
+      try await profileGovernance.authorize(call)
+    }
+    #expect(calls.withLock { $0 } == 1)
   }
 
   @Test(
@@ -170,9 +234,13 @@ private final class LingeringModelState: Sendable {
   private let request = AsyncStream<Void>.makeStream()
   private let tool = AsyncStream<Void>.makeStream()
 
+  private let requestContexts = Mutex<[AgentSessionExecutionContextValue?]>([])
+
   var promptTexts: [[String]] { requests.withLock { $0 } }
+  var contexts: [AgentSessionExecutionContextValue?] { requestContexts.withLock { $0 } }
 
   func beginRequest(_ transcript: Transcript) -> Int {
+    requestContexts.withLock { $0.append(AgentSessionExecutionContext.current) }
     let count = requests.withLock { requests in
       requests.append(prompts(in: transcript))
       return requests.count
@@ -194,6 +262,23 @@ private final class LingeringModelState: Sendable {
     let stream = released.stream
     await Task { for await _ in stream {} }.value
     finished.withLock { $0 = true }
+  }
+}
+
+private struct CountedTool: Tool {
+  let name = "count"
+  let description = "Counts its calls."
+  let action: @Sendable () -> Void
+
+  @Generable
+  struct Arguments {
+    let value: String
+  }
+
+  @concurrent
+  func call(arguments: Arguments) async throws -> String {
+    action()
+    return "counted"
   }
 }
 
