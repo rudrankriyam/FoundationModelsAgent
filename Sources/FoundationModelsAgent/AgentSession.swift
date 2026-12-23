@@ -33,6 +33,8 @@ public actor AgentSession {
   private var mostRecentRun: FoundationModelsAgentRun?
   private var hasActiveOperation = false
   private var pendingCheckpointRestoreFound: Bool?
+  private var unsettledSession: LanguageModelSession?
+  private var nativeSettlementTimeout: Duration = .seconds(5)
 
   public init<Model: LanguageModel>(
     model: Model,
@@ -906,7 +908,7 @@ public actor AgentSession {
     } catch {
       if !committedTranscript {
         let sanitized =
-          if startedInference {
+          if startedInference, !runContext.session.isResponding {
             await sanitizeFailedTranscript(
               runContext.session.transcript,
               fallback: runContext.activeTranscript,
@@ -1341,6 +1343,7 @@ public actor AgentSession {
           throw FoundationModelsAgentError.responseTimedOut
         }
       } catch {
+        let nativeSessionSettled = await waitForNativeSettlement(of: session)
         await recorder.record(
           runID: runID,
           kind: .modelAttemptFailed,
@@ -1354,7 +1357,8 @@ public actor AgentSession {
         let startedToolInvocation = await toolRuntime.hasStartedToolInvocation(runID: runID)
         let mayRetryAfterTools =
           !startedToolInvocation || configuration.allowsRetryAfterToolInvocation
-        guard !Task.isCancelled,
+        guard nativeSessionSettled,
+          !Task.isCancelled,
           !(error is CancellationError),
           attempt < retryPolicy.maximumAttempts,
           mayRetryAfterTools,
@@ -1519,7 +1523,7 @@ public actor AgentSession {
     } catch {
       if !committedTranscript {
         let sanitized =
-          if startedInference {
+          if startedInference, !runContext.session.isResponding {
             await sanitizeFailedTranscript(
               runContext.session.transcript,
               fallback: runContext.activeTranscript,
@@ -1599,15 +1603,21 @@ public actor AgentSession {
           return NativeStreamSnapshotBox(lastSnapshot)
         }
 
-        guard let timeout = configuration.responseTimeout else {
-          return try await consume().snapshot
+        let snapshot: LanguageModelSession.ResponseStream<Content>.Snapshot
+        if let timeout = configuration.responseTimeout {
+          do {
+            snapshot = try await withFoundationModelsAgentTimeout(timeout, operation: consume)
+              .snapshot
+          } catch is FoundationModelsAgentTimeoutMarker {
+            throw FoundationModelsAgentError.responseTimedOut
+          }
+        } else {
+          snapshot = try await consume().snapshot
         }
-        do {
-          return try await withFoundationModelsAgentTimeout(timeout, operation: consume).snapshot
-        } catch is FoundationModelsAgentTimeoutMarker {
-          throw FoundationModelsAgentError.responseTimedOut
-        }
+        _ = await waitForNativeSettlement(of: session)
+        return snapshot
       } catch {
+        let nativeSessionSettled = await waitForNativeSettlement(of: session)
         let emittedSnapshot = await state.emittedSnapshot
         let startedToolInvocation = await toolRuntime.hasStartedToolInvocation(runID: runID)
         await recorder.record(
@@ -1623,7 +1633,8 @@ public actor AgentSession {
         )
         let mayRetryAfterTools =
           !startedToolInvocation || configuration.allowsRetryAfterToolInvocation
-        guard !Task.isCancelled,
+        guard nativeSessionSettled,
+          !Task.isCancelled,
           !(error is CancellationError),
           attempt < retryPolicy.maximumAttempts,
           !emittedSnapshot,
@@ -1644,6 +1655,27 @@ public actor AgentSession {
       }
     }
     preconditionFailure("Retry policy must execute at least once.")
+  }
+
+  /// A cancelled native stream reaches its consumer before the session stops responding.
+  /// The unstructured task keeps the wait alive when the calling task is already cancelled.
+  private func waitForNativeSettlement(of session: LanguageModelSession) async -> Bool {
+    guard session.isResponding else { return true }
+    let timeout = nativeSettlementTimeout
+    let settled = await Task {
+      let deadline = ContinuousClock.now + timeout
+      while session.isResponding {
+        guard ContinuousClock.now < deadline else { return false }
+        try? await Task.sleep(for: .milliseconds(2))
+      }
+      return true
+    }.value
+    unsettledSession = settled ? nil : session
+    return settled
+  }
+
+  func setNativeSettlementTimeout(_ timeout: Duration) {
+    nativeSettlementTimeout = timeout
   }
 
   private func preparePlugins(
@@ -2142,9 +2174,10 @@ public actor AgentSession {
   }
 
   private func acquireSessionLease() throws {
-    guard !hasActiveOperation else {
+    guard !hasActiveOperation, unsettledSession?.isResponding != true else {
       throw FoundationModelsAgentError.concurrentOperation
     }
+    unsettledSession = nil
     hasActiveOperation = true
   }
 
