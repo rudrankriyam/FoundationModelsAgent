@@ -317,6 +317,55 @@ public struct BackgroundAgentTaskRecord: Codable, Equatable, Sendable {
     self.attempts = attempts
   }
 
+  func replacingSequence(_ sequence: UInt64) -> Self {
+    replacing(
+      rootTaskID: rootTaskID, parentTaskID: parentTaskID, depth: depth, sequence: sequence)
+  }
+
+  func replacingAncestry(
+    rootTaskID: BackgroundAgentTaskID,
+    parentTaskID: BackgroundAgentTaskID?,
+    depth: Int
+  ) -> Self {
+    replacing(rootTaskID: rootTaskID, parentTaskID: parentTaskID, depth: depth, sequence: sequence)
+  }
+
+  private func replacing(
+    rootTaskID: BackgroundAgentTaskID,
+    parentTaskID: BackgroundAgentTaskID?,
+    depth: Int,
+    sequence: UInt64
+  ) -> Self {
+    Self(
+      recordVersion: recordVersion,
+      id: id,
+      prompt: prompt,
+      ownerID: ownerID,
+      parentLineage: parentLineage,
+      rootTaskID: rootTaskID,
+      parentTaskID: parentTaskID,
+      metadata: metadata,
+      depth: depth,
+      priority: priority,
+      sequence: sequence,
+      recoveryPolicy: recoveryPolicy,
+      budget: budget,
+      submittedAt: submittedAt,
+      updatedAt: updatedAt,
+      firstStartedAt: firstStartedAt,
+      settledAt: settledAt,
+      state: state,
+      attemptCount: attemptCount,
+      lease: lease,
+      usage: usage,
+      usageOverflowed: usageOverflowed,
+      hasBegunMutation: hasBegunMutation,
+      currentToolExecution: currentToolExecution,
+      terminalReason: terminalReason,
+      attempts: attempts
+    )
+  }
+
   /// The canonical lineage the execution factory must pass into `AgentSession`.
   public var currentAttemptLineage: AgentRunLineage? {
     attempts.last?.lineage

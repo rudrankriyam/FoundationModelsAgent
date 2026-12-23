@@ -643,6 +643,322 @@ struct FoundationModelsAgentBackgroundTaskTests {
     #expect(try await coordinator.waitForSettlement(of: child).state == .cancelled)
   }
 
+  @Test("A clock that moves backwards does not make the queue unreadable")
+  func backwardClockKeepsQueueReadable() async throws {
+    let clock = Mutex(Date(timeIntervalSince1970: 50_000))
+    let gate = ExecutionGate()
+    let store = InMemoryBackgroundAgentTaskStore()
+    let coordinator = try BackgroundAgentTaskCoordinator(
+      store: store,
+      now: { clock.withLock { $0 } },
+      executionFactory: { task, _ in
+        await gate.run(task)
+        return try successfulOutcome(for: task)
+      }
+    )
+    let id = try await coordinator.submit(
+      BackgroundAgentTaskRequest(
+        prompt: "clock",
+        ownerID: "owner",
+        parentLineage: testParentLineage,
+        recoveryPolicy: .readOnly
+      )
+    )
+    await gate.waitForStartedCount(1)
+    clock.withLock { $0 = $0.addingTimeInterval(-5) }
+    await gate.releaseAll()
+    #expect(try await coordinator.waitForSettlement(of: id).state == .completed)
+
+    let relaunched = try BackgroundAgentTaskCoordinator(store: store) { task, _ in
+      try successfulOutcome(for: task)
+    }
+    try await relaunched.start()
+    #expect(await relaunched.record(for: id)?.state == .completed)
+  }
+
+  @Test("An attempt limit of one runs the task once")
+  func singleAttemptRuns() async throws {
+    let coordinator = try BackgroundAgentTaskCoordinator(
+      store: InMemoryBackgroundAgentTaskStore()
+    ) { task, context in
+      try await context.recordUsage(turns: 1)
+      return try successfulOutcome(for: task)
+    }
+    let id = try await coordinator.submit(
+      BackgroundAgentTaskRequest(
+        prompt: "once",
+        ownerID: "owner",
+        parentLineage: testParentLineage,
+        recoveryPolicy: .readOnly,
+        budget: BackgroundAgentTaskBudget(maximumAttempts: 1)
+      )
+    )
+
+    let settled = try await coordinator.waitForSettlement(of: id)
+    #expect(settled.state == .completed)
+    #expect(settled.attemptCount == 1)
+  }
+
+  @Test("Time while the app is closed does not count against the wall-clock limit")
+  func closedTimeIsNotExecutionTime() async throws {
+    let now = Date(timeIntervalSince1970: 60_000)
+    var record = makeRecord(
+      submittedAt: now.addingTimeInterval(-86_400),
+      state: .generating,
+      recoveryPolicy: .readOnly,
+      attemptCount: 1,
+      lease: lease(expiresAt: now.addingTimeInterval(-86_370)),
+      budget: BackgroundAgentTaskBudget(maximumWallClock: 60)
+    )
+    record.updatedAt = record.submittedAt.addingTimeInterval(10)
+    let coordinator = try BackgroundAgentTaskCoordinator(
+      store: InMemoryBackgroundAgentTaskStore(snapshot: snapshot(records: [record])),
+      now: { now },
+      executionFactory: { task, _ in try successfulOutcome(for: task) }
+    )
+
+    try await coordinator.start()
+    let settled = try await coordinator.waitForSettlement(of: record.id)
+    #expect(settled.state == .completed)
+    #expect(settled.attempts.first?.endedAt == record.updatedAt)
+  }
+
+  @Test("Recovery keeps readable tasks from a damaged file and backs it up")
+  func damagedFileRecovery() async throws {
+    let directory = FileManager.default.temporaryDirectory
+      .appending(path: UUID().uuidString, directoryHint: .isDirectory)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let fileURL = directory.appending(path: "background-tasks.json")
+    let store = try FileBackgroundAgentTaskStore(fileURL: fileURL)
+    let parent = makeRecord(prompt: "parent", state: .queued, recoveryPolicy: .readOnly)
+    let orphan = makeRecord(
+      prompt: "orphan", sequence: 1, state: .queued, recoveryPolicy: .readOnly
+    ).replacingAncestry(rootTaskID: parent.id, parentTaskID: parent.id, depth: 1)
+    let healthy = makeRecord(
+      prompt: "healthy", sequence: 2, state: .queued, recoveryPolicy: .readOnly)
+    try await store.saveSnapshot(snapshot(records: [parent, orphan, healthy]))
+    let damaged = try String(contentsOf: fileURL, encoding: .utf8)
+      .replacing("\"prompt\":\"parent\"", with: "\"prompt\":7")
+    try Data(damaged.utf8).write(to: fileURL, options: .atomic)
+    let coordinator = try BackgroundAgentTaskCoordinator(store: store) { task, _ in
+      try successfulOutcome(for: task)
+    }
+
+    await #expect(throws: BackgroundAgentTaskStoreError.self) {
+      try await coordinator.start()
+    }
+    #expect(try String(contentsOf: fileURL, encoding: .utf8) == damaged)
+
+    let report = try await coordinator.startRecoveringReadableTasks()
+    #expect(report.recoveredTaskIDs == [orphan.id, healthy.id])
+    #expect(report.droppedRecordCount == 1)
+    let backupURL = try #require(report.backupURL)
+    #expect(try String(contentsOf: backupURL, encoding: .utf8) == damaged)
+    for id in report.recoveredTaskIDs {
+      let settled = try await coordinator.waitForSettlement(of: id)
+      #expect(settled.state == .completed)
+      #expect(settled.parentTaskID == nil)
+    }
+  }
+
+  @Test("Recovery never runs a task that is stored more than once")
+  func recoveryDropsDuplicatedTasks() async throws {
+    let queued = makeRecord(state: .queued, recoveryPolicy: .readOnly)
+    var completed = queued
+    completed.state = .completed
+    let generating = makeRecord(
+      sequence: 1,
+      state: .generating,
+      recoveryPolicy: .nonReplayableMutation,
+      attemptCount: 1,
+      lease: lease(expiresAt: Date(timeIntervalSince1970: 930))
+    )
+    var ambiguous = generating
+    ambiguous.state = .ambiguousAfterCrash
+    let calls = ExecutionCapture()
+    let coordinator = try BackgroundAgentTaskCoordinator(
+      store: InMemoryBackgroundAgentTaskStore(
+        snapshot: snapshot(records: [queued, completed, generating, ambiguous]))
+    ) { task, _ in
+      await calls.append(task.prompt)
+      return try successfulOutcome(for: task)
+    }
+
+    let report = try await coordinator.startRecoveringReadableTasks()
+    #expect(report.recoveredTaskIDs.isEmpty)
+    #expect(report.droppedRecordCount == 4)
+    #expect(await coordinator.record(for: queued.id) == nil)
+    #expect(await coordinator.record(for: generating.id) == nil)
+    #expect(await calls.values.isEmpty)
+  }
+
+  @Test(
+    "Recovery does not replace a queue written by a newer version",
+    arguments: [
+      #"{"formatVersion":99,"records":[{"future":true}]}"#,
+      #"{"formatVersion":99,"tasks":{}}"#,
+    ]
+  )
+  func recoveryRejectsNewerFormat(newer: String) async throws {
+    let directory = FileManager.default.temporaryDirectory
+      .appending(path: UUID().uuidString, directoryHint: .isDirectory)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let fileURL = directory.appending(path: "background-tasks.json")
+    let store = try FileBackgroundAgentTaskStore(fileURL: fileURL)
+    try Data(newer.utf8).write(to: fileURL, options: .atomic)
+    let coordinator = try BackgroundAgentTaskCoordinator(store: store) { task, _ in
+      try successfulOutcome(for: task)
+    }
+
+    await #expect(throws: BackgroundAgentTaskStoreError.self) {
+      _ = try await coordinator.startRecoveringReadableTasks()
+    }
+    #expect(try String(contentsOf: fileURL, encoding: .utf8) == newer)
+  }
+
+  @Test("Recovery drops a task whose saved result belongs to another run")
+  func recoveryDropsMismatchedResult() async throws {
+    let store = InMemoryBackgroundAgentTaskStore()
+    let first = try BackgroundAgentTaskCoordinator(store: store) { task, _ in
+      try successfulOutcome(for: task)
+    }
+    let id = try await first.submit(
+      BackgroundAgentTaskRequest(
+        prompt: "finished",
+        ownerID: "owner",
+        parentLineage: testParentLineage,
+        recoveryPolicy: .readOnly
+      )
+    )
+    var record = try await first.waitForSettlement(of: id)
+    let result = try #require(record.attempts[0].taskResult)
+    record.attempts[0].taskResult = try AgentTaskResult(
+      lineage: testAttemptLineage(for: id), status: .succeeded, timing: result.timing)
+    let healthy = makeRecord(
+      prompt: "healthy", sequence: 1, state: .queued, recoveryPolicy: .readOnly)
+    let coordinator = try BackgroundAgentTaskCoordinator(
+      store: InMemoryBackgroundAgentTaskStore(snapshot: snapshot(records: [record, healthy]))
+    ) { task, _ in
+      try successfulOutcome(for: task)
+    }
+
+    let report = try await coordinator.startRecoveringReadableTasks()
+    #expect(report.recoveredTaskIDs == [healthy.id])
+    #expect(report.droppedRecordCount == 1)
+  }
+
+  @Test("The recovery report survives a scheduling failure")
+  func recoveryReportAfterSchedulingFailure() async throws {
+    let healthy = makeRecord(prompt: "healthy", state: .queued, recoveryPolicy: .readOnly)
+    let duplicate = makeRecord(sequence: 1, state: .queued, recoveryPolicy: .readOnly)
+    let coordinator = try BackgroundAgentTaskCoordinator(
+      store: FailingSaveBackgroundAgentTaskStore(
+        snapshot: snapshot(records: [healthy, duplicate, duplicate]), failingSaveNumbers: [2])
+    ) { task, _ in
+      try successfulOutcome(for: task)
+    }
+
+    await #expect(throws: (any Error).self) {
+      try await coordinator.startRecoveringReadableTasks()
+    }
+    let report = try await coordinator.startRecoveringReadableTasks()
+    #expect(report.recoveredTaskIDs == [healthy.id])
+    #expect(report.droppedRecordCount == 2)
+  }
+
+  @Test("A cancelled task can be removed while its execution unwinds")
+  func removesUnwindingTask() async throws {
+    let gate = ExecutionGate()
+    let coordinator = try makeSingleSlotCoordinator(gate: gate)
+    let id = try await coordinator.submit(makeRequest(prompt: "unwinding"))
+    await gate.waitForStartedCount(1)
+    try await coordinator.cancel(id)
+
+    #expect(try await coordinator.removeSettledTasks() == [id])
+    // The only slot is free again once the old execution has finished.
+    let next = try await coordinator.submit(makeRequest(prompt: "next"))
+    await gate.releaseAll()
+    #expect(try await coordinator.waitForSettlement(of: next).state == .completed)
+    #expect(await coordinator.record(for: id) == nil)
+  }
+
+  @Test("A removed task's ID is refused until its old execution has finished")
+  func refusesIDOfUnwindingTask() async throws {
+    let gate = ExecutionGate()
+    let coordinator = try makeSingleSlotCoordinator(gate: gate)
+    let id = try await coordinator.submit(makeRequest(prompt: "unwinding"))
+    await gate.waitForStartedCount(1)
+    try await coordinator.cancel(id)
+    #expect(try await coordinator.removeSettledTasks() == [id])
+
+    await #expect(throws: BackgroundAgentTaskCoordinatorError.duplicateTaskID(id)) {
+      try await coordinator.submit(makeRequest(id: id, prompt: "again"))
+    }
+
+    let next = try await coordinator.submit(makeRequest(prompt: "next"))
+    await gate.releaseAll()
+    _ = try await coordinator.waitForSettlement(of: next)
+    _ = try await coordinator.submit(makeRequest(id: id, prompt: "again"))
+    #expect(try await coordinator.waitForSettlement(of: id).state == .completed)
+  }
+
+  private func makeSingleSlotCoordinator(
+    gate: ExecutionGate
+  ) throws -> BackgroundAgentTaskCoordinator {
+    try BackgroundAgentTaskCoordinator(
+      store: InMemoryBackgroundAgentTaskStore(),
+      configuration: .init(maximumConcurrentTasks: 1)
+    ) { task, _ in
+      if task.prompt == "unwinding" { await gate.run(task) }
+      return try successfulOutcome(for: task)
+    }
+  }
+
+  private func makeRequest(
+    id: BackgroundAgentTaskID = BackgroundAgentTaskID(),
+    prompt: String
+  ) -> BackgroundAgentTaskRequest {
+    BackgroundAgentTaskRequest(
+      id: id,
+      prompt: prompt,
+      ownerID: "owner",
+      parentLineage: testParentLineage,
+      recoveryPolicy: .readOnly
+    )
+  }
+
+  @Test("Settled tasks can be removed without touching unfinished work")
+  func removesSettledTasks() async throws {
+    let gate = ExecutionGate()
+    let store = InMemoryBackgroundAgentTaskStore()
+    let coordinator = try BackgroundAgentTaskCoordinator(store: store) { task, _ in
+      if task.prompt == "open" { await gate.run(task) }
+      return try successfulOutcome(for: task)
+    }
+    func submit(_ prompt: String) async throws -> BackgroundAgentTaskID {
+      try await coordinator.submit(
+        BackgroundAgentTaskRequest(
+          prompt: prompt,
+          ownerID: "owner",
+          parentLineage: testParentLineage,
+          recoveryPolicy: .readOnly
+        )
+      )
+    }
+    let settled = try await submit("settled")
+    _ = try await coordinator.waitForSettlement(of: settled)
+    let open = try await submit("open")
+    await gate.waitForStartedCount(1)
+
+    #expect(try await coordinator.removeSettledTasks(settledBefore: .distantPast).isEmpty)
+    #expect(try await coordinator.removeSettledTasks() == [settled])
+    #expect(await coordinator.record(for: settled) == nil)
+    #expect(try await store.loadSnapshot()?.records.map(\.id) == [open])
+
+    await gate.releaseAll()
+    #expect(try await coordinator.waitForSettlement(of: open).state == .completed)
+  }
+
   @Test("File store round-trips versioned records and rejects corruption")
   func fileStoreAndCorruption() async throws {
     let directory = FileManager.default.temporaryDirectory

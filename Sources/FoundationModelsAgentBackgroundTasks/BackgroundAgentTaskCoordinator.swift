@@ -21,6 +21,7 @@ public actor BackgroundAgentTaskCoordinator {
   private var isPersisting = false
   private var persistenceWaiters: [CheckedContinuation<Void, Never>] = []
   private var hasStarted = false
+  private var recoveryReport = BackgroundAgentTaskRecoveryReport()
 
   public init(
     store: any BackgroundAgentTaskStore,
@@ -39,6 +40,25 @@ public actor BackgroundAgentTaskCoordinator {
 
   /// Loads durable state, classifies interrupted work, and starts eligible tasks.
   public func start() async throws {
+    try await start(recoveringDamagedStore: false)
+  }
+
+  /// Starts from a damaged store, keeping every task that is still readable and consistent.
+  ///
+  /// Call this when `start()` throws ``BackgroundAgentTaskStoreError/corruptedStore(_:)``.
+  /// ``FileBackgroundAgentTaskStore`` copies the damaged file aside before anything is
+  /// rewritten. A kept task whose parent is lost becomes a root task. On a healthy store this
+  /// is the same as `start()`. If scheduling fails after a recovery, call this again to get the
+  /// same report.
+  @discardableResult
+  public func startRecoveringReadableTasks() async throws -> BackgroundAgentTaskRecoveryReport {
+    try await start(recoveringDamagedStore: true)
+  }
+
+  @discardableResult
+  private func start(
+    recoveringDamagedStore: Bool
+  ) async throws -> BackgroundAgentTaskRecoveryReport {
     await acquirePersistenceAccess()
     var holdsPersistenceAccess = true
     defer {
@@ -50,31 +70,35 @@ public actor BackgroundAgentTaskCoordinator {
       releasePersistenceAccess()
       holdsPersistenceAccess = false
       try await resume()
-      return
+      return recoveryReport
     }
 
     var loadedRecords: [BackgroundAgentTaskID: BackgroundAgentTaskRecord] = [:]
     var loadedNextSequence: UInt64 = 0
-    if let snapshot = try await store.loadSnapshot() {
-      guard snapshot.formatVersion == BackgroundAgentTaskStoreSnapshot.currentFormatVersion else {
-        throw BackgroundAgentTaskStoreError.unsupportedFormatVersion(snapshot.formatVersion)
+    var hasSnapshot = false
+    do {
+      if let loaded = try await store.loadSnapshot() {
+        hasSnapshot = true
+        loadedRecords = try Self.validatedRecords(in: loaded)
+        loadedNextSequence = loaded.nextSequence
       }
-      for record in snapshot.records {
-        guard record.recordVersion == BackgroundAgentTaskRecord.currentRecordVersion else {
-          throw BackgroundAgentTaskCoordinatorError.unsupportedRecordVersion(record.recordVersion)
-        }
-        guard loadedRecords.updateValue(record, forKey: record.id) == nil else {
-          throw BackgroundAgentTaskCoordinatorError.duplicateTaskID(record.id)
-        }
-      }
-      loadedNextSequence = snapshot.nextSequence
-      try Self.validateLoadedSnapshot(
-        records: loadedRecords,
-        nextSequence: loadedNextSequence
+    } catch let error where recoveringDamagedStore && Self.isDamage(error) {
+      let salvage = try await store.salvageSnapshot()
+      let repaired = Self.readableRecords(in: salvage.records)
+      loadedRecords = repaired.records
+      loadedNextSequence = repaired.nextSequence
+      recoveryReport = BackgroundAgentTaskRecoveryReport(
+        recoveredTaskIDs: repaired.records.values.sorted { $0.sequence < $1.sequence }.map(\.id),
+        droppedRecordCount: salvage.unreadableRecordCount + repaired.droppedCount,
+        backupURL: salvage.backupURL,
+        wasDamaged: true
       )
+      hasSnapshot = true
+    }
+    if hasSnapshot {
       let recovery = recoverInterruptedTasks(force: true, in: loadedRecords)
       loadedRecords = recovery.records
-      if recovery.changed {
+      if recovery.changed || recoveryReport.wasDamaged {
         holdsPersistenceAccess = false
         try await commit(records: loadedRecords, nextSequence: loadedNextSequence)
       } else {
@@ -93,6 +117,38 @@ public actor BackgroundAgentTaskCoordinator {
       holdsPersistenceAccess = false
     }
     try await scheduleEligibleTasks()
+    return recoveryReport
+  }
+
+  /// Removes settled tasks that ended before `date` and returns their IDs.
+  ///
+  /// Settled tasks otherwise stay in the store. A task is kept while any of its descendants
+  /// is kept, because children are checked against their parent.
+  @discardableResult
+  public func removeSettledTasks(
+    settledBefore date: Date = .distantFuture
+  ) async throws -> [BackgroundAgentTaskID] {
+    try await ensureStarted()
+    await acquirePersistenceAccess()
+    var updatedRecords = records
+    var removed: [BackgroundAgentTaskID] = []
+    for record in records.values.sorted(by: { $0.depth > $1.depth }) {
+      guard record.state.isTerminal,
+        let settledAt = record.settledAt, settledAt < date,
+        !updatedRecords.values.contains(where: { $0.parentTaskID == record.id })
+      else {
+        continue
+      }
+      updatedRecords[record.id] = nil
+      removed.append(record.id)
+    }
+    guard !removed.isEmpty else {
+      releasePersistenceAccess()
+      return []
+    }
+    try await commit(records: updatedRecords, nextSequence: nextSequence)
+    for id in removed { settlementFailures[id] = nil }
+    return removed
   }
 
   /// Reclaims expired leases and schedules queued work.
@@ -135,7 +191,8 @@ public actor BackgroundAgentTaskCoordinator {
       }
     }
     try validate(request: request)
-    guard records[request.id] == nil else {
+    // A removed task can still be unwinding, and would settle a new task with its ID.
+    guard records[request.id] == nil, running[request.id] == nil else {
       throw BackgroundAgentTaskCoordinatorError.duplicateTaskID(request.id)
     }
 
@@ -397,7 +454,7 @@ public actor BackgroundAgentTaskCoordinator {
         return
       }
       let timestamp = now()
-      if let reason = budgetViolation(for: record, at: timestamp) {
+      if let reason = attemptViolation(for: record) ?? budgetViolation(for: record, at: timestamp) {
         record.state = .failed
         record.updatedAt = timestamp
         record.settledAt = timestamp
@@ -630,9 +687,8 @@ public actor BackgroundAgentTaskCoordinator {
     _ record: BackgroundAgentTaskRecord,
     context: BackgroundAgentTaskExecutionContext
   ) async throws -> BackgroundAgentTaskOutcome {
-    let startedAt = record.firstStartedAt ?? now()
-    let elapsed = max(0, now().timeIntervalSince(startedAt))
-    let remaining = record.budget.maximumWallClock - elapsed
+    let remaining =
+      record.budget.maximumWallClock - elapsedExecution(of: record, at: now())
     guard remaining > 0 else {
       throw BackgroundAgentTaskCoordinatorError.budgetExceeded(
         "wall clock \(record.budget.maximumWallClock) seconds"
@@ -970,9 +1026,11 @@ public actor BackgroundAgentTaskCoordinator {
           detail: record.terminalReason?.detail
         )
       } else {
+        // The process may have been gone for days, so the attempt ends at its last saved update.
+        let startedAt = record.attempts.last?.startedAt ?? timestamp
         Self.settleCurrentAttempt(
           in: &record,
-          at: timestamp,
+          at: max(startedAt, min(record.updatedAt, timestamp)),
           code: .executionFailed,
           detail: "Execution was interrupted before durable settlement."
         )
@@ -988,14 +1046,24 @@ public actor BackgroundAgentTaskCoordinator {
     return (recoveredRecords, settled, changed)
   }
 
+  private func attemptViolation(for record: BackgroundAgentTaskRecord) -> String? {
+    guard record.attemptCount >= record.budget.maximumAttempts else { return nil }
+    return "attempts \(record.attemptCount)/\(record.budget.maximumAttempts)"
+  }
+
+  /// Time spent executing, summed over attempts. Time between attempts does not count.
+  private func elapsedExecution(
+    of record: BackgroundAgentTaskRecord,
+    at timestamp: Date
+  ) -> TimeInterval {
+    record.attempts.reduce(0) { total, attempt in
+      total + max(0, (attempt.endedAt ?? timestamp).timeIntervalSince(attempt.startedAt))
+    }
+  }
+
   private func budgetViolation(for record: BackgroundAgentTaskRecord, at timestamp: Date) -> String?
   {
-    if record.attemptCount >= record.budget.maximumAttempts {
-      return "attempts \(record.attemptCount)/\(record.budget.maximumAttempts)"
-    }
-    if let started = record.firstStartedAt,
-      timestamp.timeIntervalSince(started) >= record.budget.maximumWallClock
-    {
+    if elapsedExecution(of: record, at: timestamp) >= record.budget.maximumWallClock {
       return "wall clock \(record.budget.maximumWallClock) seconds"
     }
     if record.usage.turns > record.budget.maximumTurns {
@@ -1130,251 +1198,310 @@ public actor BackgroundAgentTaskCoordinator {
     }
   }
 
-  private static func validateLoadedSnapshot(
-    records: [BackgroundAgentTaskID: BackgroundAgentTaskRecord],
-    nextSequence: UInt64
-  ) throws {
+  private static func isDamage(_ error: any Error) -> Bool {
+    if case .corruptedStore = error as? BackgroundAgentTaskStoreError { return true }
+    switch error as? BackgroundAgentTaskCoordinatorError {
+    case .duplicateTaskID, .taskResultMismatch: return true
+    default: return false
+    }
+  }
+
+  private static func validatedRecords(
+    in snapshot: BackgroundAgentTaskStoreSnapshot
+  ) throws -> [BackgroundAgentTaskID: BackgroundAgentTaskRecord] {
+    guard snapshot.formatVersion == BackgroundAgentTaskStoreSnapshot.currentFormatVersion else {
+      throw BackgroundAgentTaskStoreError.unsupportedFormatVersion(snapshot.formatVersion)
+    }
+    var records: [BackgroundAgentTaskID: BackgroundAgentTaskRecord] = [:]
+    for record in snapshot.records {
+      guard record.recordVersion == BackgroundAgentTaskRecord.currentRecordVersion else {
+        throw BackgroundAgentTaskCoordinatorError.unsupportedRecordVersion(record.recordVersion)
+      }
+      guard records.updateValue(record, forKey: record.id) == nil else {
+        throw BackgroundAgentTaskCoordinatorError.duplicateTaskID(record.id)
+      }
+    }
     let sequences = records.values.map(\.sequence)
     guard Set(sequences).count == sequences.count,
-      sequences.allSatisfy({ $0 < nextSequence })
+      sequences.allSatisfy({ $0 < snapshot.nextSequence })
     else {
       throw BackgroundAgentTaskStoreError.corruptedStore(
         "FIFO sequences are duplicated or outside nextSequence."
       )
     }
-
     for record in records.values {
-      guard record.updatedAt >= record.submittedAt,
-        record.firstStartedAt.map({ $0 >= record.submittedAt }) ?? true,
-        record.settledAt.map({ $0 >= (record.firstStartedAt ?? record.submittedAt) }) ?? true,
-        record.usage.turns >= 0,
-        record.usage.toolCalls >= 0,
-        record.usage.tokens >= 0,
-        record.budget.maximumWallClock.isFinite,
-        record.budget.maximumWallClock > 0,
-        record.budget.maximumWallClock <= maximumSupportedDurationSeconds,
-        record.budget.maximumAttempts > 0,
-        record.budget.maximumTurns >= 0,
-        record.budget.maximumToolCalls >= 0,
-        record.budget.maximumTokens >= 0,
-        record.parentLineage.depth.rawValue < Int.max,
-        record.attemptCount == record.attempts.count,
-        (record.attempts.isEmpty && record.firstStartedAt == nil)
-          || (!record.attempts.isEmpty
-            && record.firstStartedAt == record.attempts.first?.startedAt)
+      try validateAncestry(of: record, in: records)
+      try validate(record)
+    }
+    return records
+  }
+
+  /// Keeps consistent records, detaches children from lost parents, and renumbers the queue.
+  /// Copies of one task can disagree about whether it already ran, so none of them is kept.
+  private static func readableRecords(
+    in candidates: [BackgroundAgentTaskRecord]
+  ) -> (
+    records: [BackgroundAgentTaskID: BackgroundAgentTaskRecord],
+    nextSequence: UInt64,
+    droppedCount: Int
+  ) {
+    let copies = Dictionary(grouping: candidates, by: \.id)
+    let ordered = candidates.filter { copies[$0.id]?.count == 1 }.sorted {
+      ($0.depth, $0.sequence, $0.submittedAt) < ($1.depth, $1.sequence, $1.submittedAt)
+    }
+    var kept: [BackgroundAgentTaskRecord] = []
+    var records: [BackgroundAgentTaskID: BackgroundAgentTaskRecord] = [:]
+    for candidate in ordered {
+      guard candidate.recordVersion == BackgroundAgentTaskRecord.currentRecordVersion,
+        (try? validate(candidate)) != nil
+      else {
+        continue
+      }
+      var record = candidate
+      if (try? validateAncestry(of: record, in: records)) == nil {
+        record = record.replacingAncestry(rootTaskID: record.id, parentTaskID: nil, depth: 0)
+        if let parentID = candidate.parentTaskID, let parent = records[parentID] {
+          let attached = candidate.replacingAncestry(
+            rootTaskID: parent.rootTaskID, parentTaskID: parentID, depth: parent.depth + 1)
+          if (try? validateAncestry(of: attached, in: records)) != nil { record = attached }
+        }
+      }
+      records[record.id] = record
+      kept.append(record)
+    }
+    kept.sort { ($0.sequence, $0.submittedAt) < ($1.sequence, $1.submittedAt) }
+    for (index, record) in kept.enumerated() {
+      records[record.id] = record.replacingSequence(UInt64(index))
+    }
+    return (records, UInt64(kept.count), candidates.count - kept.count)
+  }
+
+  private static func validateAncestry(
+    of record: BackgroundAgentTaskRecord,
+    in records: [BackgroundAgentTaskID: BackgroundAgentTaskRecord]
+  ) throws {
+    if let parentID = record.parentTaskID {
+      guard let parent = records[parentID],
+        parent.ownerID == record.ownerID,
+        parent.rootTaskID == record.rootTaskID,
+        parent.depth < Int.max,
+        record.depth == parent.depth + 1,
+        parent.attempts.contains(where: { $0.lineage == record.parentLineage })
       else {
         throw BackgroundAgentTaskStoreError.corruptedStore(
-          "Task \(record.id) has invalid dates, usage, budgets, or attempt accounting."
+          "Task \(record.id) has invalid scheduler ancestry."
+        )
+      }
+    } else {
+      guard record.rootTaskID == record.id, record.depth == 0 else {
+        throw BackgroundAgentTaskStoreError.corruptedStore(
+          "Root task \(record.id) has invalid scheduler ancestry."
+        )
+      }
+    }
+  }
+
+  private static func validate(_ record: BackgroundAgentTaskRecord) throws {
+    // Dates come from the device clock, which can move backwards, so their order proves nothing.
+    guard record.usage.turns >= 0,
+      record.usage.toolCalls >= 0,
+      record.usage.tokens >= 0,
+      record.budget.maximumWallClock.isFinite,
+      record.budget.maximumWallClock > 0,
+      record.budget.maximumWallClock <= maximumSupportedDurationSeconds,
+      record.budget.maximumAttempts > 0,
+      record.budget.maximumTurns >= 0,
+      record.budget.maximumToolCalls >= 0,
+      record.budget.maximumTokens >= 0,
+      record.parentLineage.depth.rawValue < Int.max,
+      record.attemptCount == record.attempts.count,
+      (record.attempts.isEmpty && record.firstStartedAt == nil)
+        || (!record.attempts.isEmpty
+          && record.firstStartedAt == record.attempts.first?.startedAt)
+    else {
+      throw BackgroundAgentTaskStoreError.corruptedStore(
+        "Task \(record.id) has invalid dates, usage, budgets, or attempt accounting."
+      )
+    }
+
+    var seenRunIDs: Set<AgentRunID> = []
+    for (index, attempt) in record.attempts.enumerated() {
+      let lineage = attempt.lineage
+      guard lineage.taskID == record.id.agentTaskID,
+        lineage.relationship == .background,
+        lineage.parentRunID == record.parentLineage.runID,
+        lineage.rootRunID == record.parentLineage.rootRunID,
+        lineage.depth.rawValue == record.parentLineage.depth.rawValue + 1,
+        seenRunIDs.insert(lineage.runID).inserted,
+        (attempt.endedAt == nil) == (attempt.terminalCode == nil),
+        attempt.taskResult.map({ $0.lineage == lineage }) ?? true,
+        index == record.attempts.indices.last || attempt.taskResult == nil,
+        index == record.attempts.indices.last || attempt.endedAt != nil,
+        index == record.attempts.indices.last || attempt.terminalCode == .executionFailed
+      else {
+        throw BackgroundAgentTaskStoreError.corruptedStore(
+          "Task \(record.id) has invalid or repeated canonical attempt lineage."
         )
       }
 
-      if let parentID = record.parentTaskID {
-        guard let parent = records[parentID],
-          parent.ownerID == record.ownerID,
-          parent.rootTaskID == record.rootTaskID,
-          parent.depth < Int.max,
-          record.depth == parent.depth + 1,
-          parent.attempts.contains(where: { $0.lineage == record.parentLineage })
-        else {
-          throw BackgroundAgentTaskStoreError.corruptedStore(
-            "Task \(record.id) has invalid scheduler ancestry."
-          )
-        }
-      } else {
-        guard record.rootTaskID == record.id, record.depth == 0 else {
-          throw BackgroundAgentTaskStoreError.corruptedStore(
-            "Root task \(record.id) has invalid scheduler ancestry."
-          )
-        }
-      }
-
-      var seenRunIDs: Set<AgentRunID> = []
-      for (index, attempt) in record.attempts.enumerated() {
-        let lineage = attempt.lineage
-        guard lineage.taskID == record.id.agentTaskID,
-          lineage.relationship == .background,
-          lineage.parentRunID == record.parentLineage.runID,
-          lineage.rootRunID == record.parentLineage.rootRunID,
-          lineage.depth.rawValue == record.parentLineage.depth.rawValue + 1,
-          seenRunIDs.insert(lineage.runID).inserted,
-          attempt.endedAt.map({ $0 >= attempt.startedAt }) ?? true,
-          (attempt.endedAt == nil) == (attempt.terminalCode == nil),
-          attempt.taskResult.map({ $0.lineage == lineage }) ?? true,
-          index == record.attempts.indices.last || attempt.taskResult == nil,
-          index == record.attempts.indices.last || attempt.endedAt != nil,
-          index == record.attempts.indices.last || attempt.terminalCode == .executionFailed,
-          index == record.attempts.startIndex
-            || (record.attempts[index - 1].endedAt.map {
-              attempt.startedAt >= $0
-            } ?? false)
-        else {
-          throw BackgroundAgentTaskStoreError.corruptedStore(
-            "Task \(record.id) has invalid or repeated canonical attempt lineage."
-          )
-        }
-
-        switch (attempt.mutationName, attempt.mutationIdempotencyKey, record.recoveryPolicy) {
-        case (nil, nil, _):
-          break
-        case (.some(let name), nil, .nonReplayableMutation)
-        where !name.isEmpty && index == record.attempts.indices.last:
-          break
-        case (.some(let name), .some(let attemptKey), .idempotentMutation(let declaredKey))
-        where !name.isEmpty && attemptKey == declaredKey:
-          break
-        default:
-          throw BackgroundAgentTaskStoreError.corruptedStore(
-            "Task \(record.id) attempt contains mutation evidence that disagrees with its recovery policy."
-          )
-        }
-      }
-
-      let lastAttempt = record.attempts.last
-      let terminalSchedulerDecision =
-        record.state.isTerminal
-        && lastAttempt?.endedAt != nil
-        && lastAttempt?.endedAt.map({ end in
-          record.settledAt.map({ end <= $0 }) ?? false
-        }) == true
-        && lastAttempt?.terminalCode == .executionFailed
-        && lastAttempt?.taskResult == nil
-        && !(record.recoveryPolicy == .nonReplayableMutation
-          && lastAttempt?.mutationName != nil)
-        && ((record.state == .cancelled && record.terminalReason?.code == .cancelled)
-          || (record.state == .failed && record.terminalReason?.code == .budgetExceeded))
-
-      if record.state.isTerminal {
-        guard record.settledAt != nil, record.terminalReason != nil,
-          record.lease == nil, record.currentToolExecution == nil,
-          record.attempts.isEmpty
-            || (record.attempts.last?.endedAt == record.settledAt
-              && record.attempts.last?.terminalCode == record.terminalReason?.code
-              && record.attempts.last?.terminalDetail == record.terminalReason?.detail)
-            || terminalSchedulerDecision
-        else {
-          throw BackgroundAgentTaskStoreError.corruptedStore(
-            "Terminal task \(record.id) has inconsistent settlement state."
-          )
-        }
-      } else {
-        guard record.settledAt == nil, record.terminalReason == nil,
-          record.taskResult == nil
-        else {
-          throw BackgroundAgentTaskStoreError.corruptedStore(
-            "Open task \(record.id) contains terminal evidence."
-          )
-        }
-      }
-
-      switch record.state {
-      case .queued:
-        guard record.lease == nil, record.currentToolExecution == nil,
-          record.attempts.last?.endedAt != nil || record.attempts.isEmpty
-        else {
-          throw BackgroundAgentTaskStoreError.corruptedStore(
-            "Queued task \(record.id) still has an execution lease."
-          )
-        }
-      case .executingTool:
-        guard record.lease != nil, record.currentToolExecution != nil,
-          record.attempts.last?.endedAt == nil
-        else {
-          throw BackgroundAgentTaskStoreError.corruptedStore(
-            "Executing task \(record.id) lacks its durable tool boundary."
-          )
-        }
-      case .preparing, .generating, .awaitingApproval, .settling:
-        guard record.lease != nil, record.attempts.last?.endedAt == nil else {
-          throw BackgroundAgentTaskStoreError.corruptedStore(
-            "Active task \(record.id) lacks an execution lease."
-          )
-        }
-      case .completed, .failed, .cancelled, .ambiguousAfterCrash:
+      switch (attempt.mutationName, attempt.mutationIdempotencyKey, record.recoveryPolicy) {
+      case (nil, nil, _):
         break
-      }
-
-      let lastAttemptHasMutation = record.attempts.last?.mutationName != nil
-      if record.state == .queued || terminalSchedulerDecision {
-        guard !record.hasBegunMutation,
-          record.state != .queued
-            || record.recoveryPolicy != .nonReplayableMutation
-            || record.attempts.allSatisfy({ $0.mutationName == nil })
-        else {
-          throw BackgroundAgentTaskStoreError.corruptedStore(
-            "Queued task \(record.id) retains mutation evidence that cannot be replayed."
-          )
-        }
-      } else {
-        guard record.hasBegunMutation == lastAttemptHasMutation else {
-          throw BackgroundAgentTaskStoreError.corruptedStore(
-            "Task \(record.id) mutation flag disagrees with its current attempt evidence."
-          )
-        }
-      }
-
-      if record.hasBegunMutation {
-        guard let attempt = record.attempts.last,
-          let mutationName = attempt.mutationName,
-          !mutationName.isEmpty,
-          record.recoveryPolicy != .readOnly
-        else {
-          throw BackgroundAgentTaskStoreError.corruptedStore(
-            "Task \(record.id) has an invalid mutation boundary."
-          )
-        }
-        switch record.recoveryPolicy {
-        case .readOnly:
-          throw BackgroundAgentTaskStoreError.corruptedStore(
-            "Read-only task \(record.id) contains a mutation boundary."
-          )
-        case .nonReplayableMutation:
-          guard attempt.mutationIdempotencyKey == nil else {
-            throw BackgroundAgentTaskStoreError.corruptedStore(
-              "Non-replayable task \(record.id) contains an idempotency key."
-            )
-          }
-        case .idempotentMutation(let key):
-          guard attempt.mutationIdempotencyKey == key else {
-            throw BackgroundAgentTaskStoreError.corruptedStore(
-              "Task \(record.id) mutation key does not match its recovery policy."
-            )
-          }
-        }
-        if let tool = record.currentToolExecution, tool.isMutation {
-          guard tool.name == attempt.mutationName,
-            tool.idempotencyKey == attempt.mutationIdempotencyKey
-          else {
-            throw BackgroundAgentTaskStoreError.corruptedStore(
-              "Task \(record.id) tool boundary disagrees with its attempt evidence."
-            )
-          }
-        }
-      } else if record.currentToolExecution?.isMutation == true {
+      case (.some(let name), nil, .nonReplayableMutation)
+      where !name.isEmpty && index == record.attempts.indices.last:
+        break
+      case (.some(let name), .some(let attemptKey), .idempotentMutation(let declaredKey))
+      where !name.isEmpty && attemptKey == declaredKey:
+        break
+      default:
         throw BackgroundAgentTaskStoreError.corruptedStore(
-          "Task \(record.id) hides an active mutation boundary."
+          "Task \(record.id) attempt contains mutation evidence that disagrees with its recovery policy."
         )
       }
+    }
 
-      if let result = record.taskResult {
-        let projected = try settlement(for: result, record: record)
-        guard projected.state == record.state,
-          projected.code == record.terminalReason?.code,
-          projected.detail == record.terminalReason?.detail,
-          record.attempts.last?.terminalCode == projected.code,
-          record.attempts.last?.terminalDetail == projected.detail,
-          record.attempts.last?.taskResult == result,
-          record.attempts.last?.endedAt == record.settledAt
-        else {
+    let lastAttempt = record.attempts.last
+    let terminalSchedulerDecision =
+      record.state.isTerminal
+      && lastAttempt?.endedAt != nil
+      && lastAttempt?.terminalCode == .executionFailed
+      && lastAttempt?.taskResult == nil
+      && !(record.recoveryPolicy == .nonReplayableMutation
+        && lastAttempt?.mutationName != nil)
+      && ((record.state == .cancelled && record.terminalReason?.code == .cancelled)
+        || (record.state == .failed && record.terminalReason?.code == .budgetExceeded))
+
+    if record.state.isTerminal {
+      guard record.settledAt != nil, record.terminalReason != nil,
+        record.lease == nil, record.currentToolExecution == nil,
+        record.attempts.isEmpty
+          || (record.attempts.last?.endedAt == record.settledAt
+            && record.attempts.last?.terminalCode == record.terminalReason?.code
+            && record.attempts.last?.terminalDetail == record.terminalReason?.detail)
+          || terminalSchedulerDecision
+      else {
+        throw BackgroundAgentTaskStoreError.corruptedStore(
+          "Terminal task \(record.id) has inconsistent settlement state."
+        )
+      }
+    } else {
+      guard record.settledAt == nil, record.terminalReason == nil,
+        record.taskResult == nil
+      else {
+        throw BackgroundAgentTaskStoreError.corruptedStore(
+          "Open task \(record.id) contains terminal evidence."
+        )
+      }
+    }
+
+    switch record.state {
+    case .queued:
+      guard record.lease == nil, record.currentToolExecution == nil,
+        record.attempts.last?.endedAt != nil || record.attempts.isEmpty
+      else {
+        throw BackgroundAgentTaskStoreError.corruptedStore(
+          "Queued task \(record.id) still has an execution lease."
+        )
+      }
+    case .executingTool:
+      guard record.lease != nil, record.currentToolExecution != nil,
+        record.attempts.last?.endedAt == nil
+      else {
+        throw BackgroundAgentTaskStoreError.corruptedStore(
+          "Executing task \(record.id) lacks its durable tool boundary."
+        )
+      }
+    case .preparing, .generating, .awaitingApproval, .settling:
+      guard record.lease != nil, record.attempts.last?.endedAt == nil else {
+        throw BackgroundAgentTaskStoreError.corruptedStore(
+          "Active task \(record.id) lacks an execution lease."
+        )
+      }
+    case .completed, .failed, .cancelled, .ambiguousAfterCrash:
+      break
+    }
+
+    let lastAttemptHasMutation = record.attempts.last?.mutationName != nil
+    if record.state == .queued || terminalSchedulerDecision {
+      guard !record.hasBegunMutation,
+        record.state != .queued
+          || record.recoveryPolicy != .nonReplayableMutation
+          || record.attempts.allSatisfy({ $0.mutationName == nil })
+      else {
+        throw BackgroundAgentTaskStoreError.corruptedStore(
+          "Queued task \(record.id) retains mutation evidence that cannot be replayed."
+        )
+      }
+    } else {
+      guard record.hasBegunMutation == lastAttemptHasMutation else {
+        throw BackgroundAgentTaskStoreError.corruptedStore(
+          "Task \(record.id) mutation flag disagrees with its current attempt evidence."
+        )
+      }
+    }
+
+    if record.hasBegunMutation {
+      guard let attempt = record.attempts.last,
+        let mutationName = attempt.mutationName,
+        !mutationName.isEmpty,
+        record.recoveryPolicy != .readOnly
+      else {
+        throw BackgroundAgentTaskStoreError.corruptedStore(
+          "Task \(record.id) has an invalid mutation boundary."
+        )
+      }
+      switch record.recoveryPolicy {
+      case .readOnly:
+        throw BackgroundAgentTaskStoreError.corruptedStore(
+          "Read-only task \(record.id) contains a mutation boundary."
+        )
+      case .nonReplayableMutation:
+        guard attempt.mutationIdempotencyKey == nil else {
           throw BackgroundAgentTaskStoreError.corruptedStore(
-            "Task \(record.id) canonical result disagrees with scheduler settlement."
+            "Non-replayable task \(record.id) contains an idempotency key."
+          )
+        }
+      case .idempotentMutation(let key):
+        guard attempt.mutationIdempotencyKey == key else {
+          throw BackgroundAgentTaskStoreError.corruptedStore(
+            "Task \(record.id) mutation key does not match its recovery policy."
           )
         }
       }
-      if record.state == .completed, record.taskResult == nil {
+      if let tool = record.currentToolExecution, tool.isMutation {
+        guard tool.name == attempt.mutationName,
+          tool.idempotencyKey == attempt.mutationIdempotencyKey
+        else {
+          throw BackgroundAgentTaskStoreError.corruptedStore(
+            "Task \(record.id) tool boundary disagrees with its attempt evidence."
+          )
+        }
+      }
+    } else if record.currentToolExecution?.isMutation == true {
+      throw BackgroundAgentTaskStoreError.corruptedStore(
+        "Task \(record.id) hides an active mutation boundary."
+      )
+    }
+
+    if let result = record.taskResult {
+      let projected = try settlement(for: result, record: record)
+      guard projected.state == record.state,
+        projected.code == record.terminalReason?.code,
+        projected.detail == record.terminalReason?.detail,
+        record.attempts.last?.terminalCode == projected.code,
+        record.attempts.last?.terminalDetail == projected.detail,
+        record.attempts.last?.taskResult == result,
+        record.attempts.last?.endedAt == record.settledAt
+      else {
         throw BackgroundAgentTaskStoreError.corruptedStore(
-          "Completed task \(record.id) lacks its canonical task result."
+          "Task \(record.id) canonical result disagrees with scheduler settlement."
         )
       }
+    }
+    if record.state == .completed, record.taskResult == nil {
+      throw BackgroundAgentTaskStoreError.corruptedStore(
+        "Completed task \(record.id) lacks its canonical task result."
+      )
     }
   }
 
