@@ -52,6 +52,33 @@ private actor TestMemoryIndex: FoundationModelsAgentMemoryIndex {
   }
 }
 
+/// Runs `change` during a search and finds nothing itself.
+private actor ChangingMemoryIndex: FoundationModelsAgentMemoryIndex {
+  private var change: (@Sendable () async throws -> Void)?
+
+  func onSearch(_ change: @escaping @Sendable () async throws -> Void) {
+    self.change = change
+  }
+
+  func upsert(_ record: FoundationModelsAgentMemoryRecord) {}
+
+  func search(
+    query: String,
+    in scope: FoundationModelsAgentMemoryScope,
+    limit: Int
+  ) async throws -> [FoundationModelsAgentMemorySearchCandidate] {
+    try await change?()
+    return []
+  }
+
+  func remove(id: UUID, in scope: FoundationModelsAgentMemoryScope) {}
+  func removeAll(in scope: FoundationModelsAgentMemoryScope) {}
+}
+
+private enum MemoryChange: CaseIterable {
+  case forget, purge, correct
+}
+
 private actor TestConsolidator: FoundationModelsAgentMemoryConsolidator {
   private var failuresRemaining: Int
   private let drafts: [FoundationModelsAgentMemoryCandidateDraft]
@@ -308,6 +335,71 @@ struct FoundationModelsAgentMemoryTests {
 
     try await coordinator.purge(original.id)
     #expect(await store.record(id: correction.id, in: scope)?.supersedes.isEmpty == true)
+  }
+
+  @Test("Finds the current value behind many superseded and restricted matches")
+  func searchFiltersBeforeCapping() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = try SQLiteFoundationModelsAgentMemoryStore(
+      databaseURL: directory.appending(path: "memory.sqlite"))
+    let scope = try makeScope()
+    let index = TestMemoryIndex()
+    for coordinator in [
+      FoundationModelsAgentMemoryCoordinator(
+        scope: scope,
+        store: store,
+        disclosurePolicy: .init(destination: .remote)
+      ),
+      FoundationModelsAgentMemoryCoordinator(
+        scope: scope,
+        store: store,
+        disclosurePolicy: .init(destination: .remote),
+        index: index
+      ),
+    ] {
+      var current = try await coordinator.remember("favorite color")
+      for revision in 1...40 {
+        current = try await coordinator.correct(
+          recordIDs: [current.id],
+          with: "The user now says their favorite color is shade \(revision)."
+        )
+      }
+      for _ in 0..<40 {
+        _ = try await coordinator.remember("favorite color", sensitivity: .restricted)
+      }
+
+      let results = try await coordinator.search("favorite color")
+      #expect(results.contains { $0.id == current.id })
+      #expect(results.allSatisfy { $0.record.status == .active })
+      #expect(results.allSatisfy { $0.record.sensitivity != .restricted })
+      try await coordinator.purge()
+    }
+  }
+
+  @Test(
+    "A record changed during a search is not returned", arguments: MemoryChange.allCases)
+  fileprivate func searchRechecksRecords(change: MemoryChange) async throws {
+    let index = ChangingMemoryIndex()
+    let coordinator = FoundationModelsAgentMemoryCoordinator(
+      scope: try makeScope(),
+      store: InMemoryFoundationModelsAgentMemoryStore(),
+      disclosurePolicy: .init(destination: .onDevice),
+      index: index
+    )
+    let record = try await coordinator.remember("favorite color is blue")
+    #expect(try await coordinator.search("favorite color").map(\.id) == [record.id])
+    await index.onSearch {
+      switch change {
+      case .forget: try await coordinator.forget(record.id)
+      case .purge: try await coordinator.purge(record.id)
+      case .correct:
+        _ = try await coordinator.correct(recordIDs: [record.id], with: "favorite color is red")
+      }
+    }
+
+    let results = try await coordinator.search("favorite color")
+    #expect(!results.contains { $0.id == record.id })
   }
 
   @Test("Context packing is bounded, delimited, and records source identifiers")
