@@ -611,18 +611,18 @@ actor FoundationModelsAgentMemoryRuntime {
         let records = try await store.records(ids: candidates.map(\.id), in: scope).filter {
           $0.status == .active && $0.isValid(at: now) && disclosurePolicy.allows($0.sensitivity)
         }
-        let (nextLimit, overflow) = limit.multipliedReportingOverflow(by: 4)
-        if records.count < maximum, candidates.count >= limit,
-          candidates.count > previousCount, !overflow
-        {
-          previousCount = candidates.count
-          limit = nextLimit
-          continue
-        }
         for record in records { disclosable[record.id] = record }
         candidateIDs.formUnion(candidates.map(\.id))
         merge(candidates.filter { disclosable[$0.id] != nil }, into: &relevance)
-        return
+
+        let (nextLimit, overflow) = limit.multipliedReportingOverflow(by: 4)
+        guard Set(records.map(\.id)).count < maximum, candidates.count >= limit,
+          candidates.count > previousCount, !overflow
+        else {
+          return
+        }
+        previousCount = candidates.count
+        limit = nextLimit
       }
     }
 
