@@ -52,6 +52,33 @@ private actor TestMemoryIndex: FoundationModelsAgentMemoryIndex {
   }
 }
 
+/// Runs `change` during a search and finds nothing itself.
+private actor ChangingMemoryIndex: FoundationModelsAgentMemoryIndex {
+  private var change: (@Sendable () async throws -> Void)?
+
+  func onSearch(_ change: @escaping @Sendable () async throws -> Void) {
+    self.change = change
+  }
+
+  func upsert(_ record: FoundationModelsAgentMemoryRecord) {}
+
+  func search(
+    query: String,
+    in scope: FoundationModelsAgentMemoryScope,
+    limit: Int
+  ) async throws -> [FoundationModelsAgentMemorySearchCandidate] {
+    try await change?()
+    return []
+  }
+
+  func remove(id: UUID, in scope: FoundationModelsAgentMemoryScope) {}
+  func removeAll(in scope: FoundationModelsAgentMemoryScope) {}
+}
+
+private enum MemoryChange: CaseIterable {
+  case forget, purge, correct
+}
+
 private actor TestConsolidator: FoundationModelsAgentMemoryConsolidator {
   private var failuresRemaining: Int
   private let drafts: [FoundationModelsAgentMemoryCandidateDraft]
@@ -348,6 +375,31 @@ struct FoundationModelsAgentMemoryTests {
       #expect(results.allSatisfy { $0.record.sensitivity != .restricted })
       try await coordinator.purge()
     }
+  }
+
+  @Test(
+    "A record changed during a search is not returned", arguments: MemoryChange.allCases)
+  fileprivate func searchRechecksRecords(change: MemoryChange) async throws {
+    let index = ChangingMemoryIndex()
+    let coordinator = FoundationModelsAgentMemoryCoordinator(
+      scope: try makeScope(),
+      store: InMemoryFoundationModelsAgentMemoryStore(),
+      disclosurePolicy: .init(destination: .onDevice),
+      index: index
+    )
+    let record = try await coordinator.remember("favorite color is blue")
+    #expect(try await coordinator.search("favorite color").map(\.id) == [record.id])
+    await index.onSearch {
+      switch change {
+      case .forget: try await coordinator.forget(record.id)
+      case .purge: try await coordinator.purge(record.id)
+      case .correct:
+        _ = try await coordinator.correct(recordIDs: [record.id], with: "favorite color is red")
+      }
+    }
+
+    let results = try await coordinator.search("favorite color")
+    #expect(!results.contains { $0.id == record.id })
   }
 
   @Test("Context packing is bounded, delimited, and records source identifiers")

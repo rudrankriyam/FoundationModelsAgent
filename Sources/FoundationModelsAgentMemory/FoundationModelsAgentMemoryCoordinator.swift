@@ -598,25 +598,28 @@ actor FoundationModelsAgentMemoryRuntime {
     )
 
     var relevance: [UUID: Double] = [:]
-    var disclosable: [UUID: FoundationModelsAgentMemoryRecord] = [:]
+    var disclosableIDs: Set<UUID> = []
     var candidateIDs: Set<UUID> = []
-    let now = Date()
+    func disclosableRecords(ids: [UUID]) async throws -> [FoundationModelsAgentMemoryRecord] {
+      let now = Date()
+      return try await store.records(ids: ids, in: scope).filter {
+        $0.status == .active && $0.isValid(at: now) && disclosurePolicy.allows($0.sensitivity)
+      }
+    }
     func collect(
-      _ search: (Int) async throws -> [FoundationModelsAgentMemorySearchCandidate]
+      _ search: (Int) async throws -> [FoundationModelsAgentMemorySearchCandidate]?
     ) async throws {
       var limit = overfetch
       var previousCount = 0
-      while true {
-        let candidates = try await search(limit)
-        let records = try await store.records(ids: candidates.map(\.id), in: scope).filter {
-          $0.status == .active && $0.isValid(at: now) && disclosurePolicy.allows($0.sensitivity)
-        }
-        for record in records { disclosable[record.id] = record }
-        candidateIDs.formUnion(candidates.map(\.id))
-        merge(candidates.filter { disclosable[$0.id] != nil }, into: &relevance)
+      while let candidates = try await search(limit) {
+        let ids = Set(candidates.map(\.id))
+        let unread = Array(ids.subtracting(candidateIDs))
+        disclosableIDs.formUnion(try await disclosableRecords(ids: unread).map(\.id))
+        candidateIDs.formUnion(ids)
+        merge(candidates.filter { disclosableIDs.contains($0.id) }, into: &relevance)
 
         let (nextLimit, overflow) = limit.multipliedReportingOverflow(by: 4)
-        guard Set(records.map(\.id)).count < maximum, candidates.count >= limit,
+        guard ids.intersection(disclosableIDs).count < maximum, candidates.count >= limit,
           candidates.count > previousCount, !overflow
         else {
           return
@@ -628,23 +631,28 @@ actor FoundationModelsAgentMemoryRuntime {
 
     try await collect { try await store.lexicalSearch(query: query, in: scope, limit: $0) }
     if let index {
-      do {
-        try await collect { try await index.search(query: query, in: scope, limit: $0) }
-      } catch {
-        await emit(
-          .init(
-            kind: .indexingFailed,
-            scope: scope,
-            attributes: [
-              "operation": "search",
-              "error_type": String(reflecting: Swift.type(of: error)),
-            ]
+      try await collect { limit in
+        do {
+          return try await index.search(query: query, in: scope, limit: limit)
+        } catch {
+          await emit(
+            .init(
+              kind: .indexingFailed,
+              scope: scope,
+              attributes: [
+                "operation": "search",
+                "error_type": String(reflecting: Swift.type(of: error)),
+              ]
+            )
           )
-        )
+          return nil
+        }
       }
     }
 
-    let results = disclosable.values.map {
+    // A record can be forgotten, purged or corrected while the searches above are suspended.
+    let current = try await disclosableRecords(ids: Array(disclosableIDs))
+    let results = current.map {
       FoundationModelsAgentMemorySearchResult(record: $0, relevance: relevance[$0.id, default: 0])
     }.sorted(by: Self.resultsBefore).prefix(maximum).map { $0 }
 
@@ -654,7 +662,7 @@ actor FoundationModelsAgentMemoryRuntime {
         scope: scope,
         attributes: [
           "candidate_count": String(candidateIDs.count),
-          "filtered_count": String(candidateIDs.count - disclosable.count),
+          "filtered_count": String(candidateIDs.count - current.count),
         ]
       )
     )
