@@ -310,6 +310,46 @@ struct FoundationModelsAgentMemoryTests {
     #expect(await store.record(id: correction.id, in: scope)?.supersedes.isEmpty == true)
   }
 
+  @Test("Finds the current value behind many superseded and restricted matches")
+  func searchFiltersBeforeCapping() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = try SQLiteFoundationModelsAgentMemoryStore(
+      databaseURL: directory.appending(path: "memory.sqlite"))
+    let scope = try makeScope()
+    let index = TestMemoryIndex()
+    for coordinator in [
+      FoundationModelsAgentMemoryCoordinator(
+        scope: scope,
+        store: store,
+        disclosurePolicy: .init(destination: .remote)
+      ),
+      FoundationModelsAgentMemoryCoordinator(
+        scope: scope,
+        store: store,
+        disclosurePolicy: .init(destination: .remote),
+        index: index
+      ),
+    ] {
+      var current = try await coordinator.remember("favorite color")
+      for revision in 1...40 {
+        current = try await coordinator.correct(
+          recordIDs: [current.id],
+          with: "The user now says their favorite color is shade \(revision)."
+        )
+      }
+      for _ in 0..<40 {
+        _ = try await coordinator.remember("favorite color", sensitivity: .restricted)
+      }
+
+      let results = try await coordinator.search("favorite color")
+      #expect(results.contains { $0.id == current.id })
+      #expect(results.allSatisfy { $0.record.status == .active })
+      #expect(results.allSatisfy { $0.record.sensitivity != .restricted })
+      try await coordinator.purge()
+    }
+  }
+
   @Test("Context packing is bounded, delimited, and records source identifiers")
   func boundedContext() async throws {
     let scope = try makeScope()
