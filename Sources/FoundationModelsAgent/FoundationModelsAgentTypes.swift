@@ -142,6 +142,10 @@ public struct FoundationModelsAgentRetryPolicy: Sendable {
 
   public static let none = try! FoundationModelsAgentRetryPolicy(maximumAttempts: 1) { _ in false }
 
+  /// Retries timeouts and rate limits.
+  ///
+  /// Chat Completions HTTP errors (429 and 5xx) are retried only when the `AppleUtilities` trait
+  /// is enabled.
   public static func transient(maximumAttempts: Int = 3, delay: Duration = .milliseconds(250))
     throws -> Self
   {

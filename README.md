@@ -356,6 +356,12 @@ let agent = try AgentSession(
 }
 ```
 
+Compacted profile sessions save only the compacted history. Details from early
+turns can be lost when history is summarized. Keep facts that must last in
+memory or in the instructions. If a profile rewrites the history without the
+current prompt, the entries reported for that run can be incomplete or include
+earlier ones.
+
 Those are Apple's native profile modifiers, not implementations supplied or
 replaced by FoundationModelsAgent. Avoid `rollingWindow(entries:)` in a profile
 that relies on instructions or tools. It keeps the last entries of the whole
@@ -1111,7 +1117,8 @@ late result does not reach the transcript, events, or checkpoint.
 - With `.preserve`, the next message sees whatever the native transcript held
   when the response stopped.
 - In profile mode the profile closure runs again, so state kept inside the
-  profile starts over, as it does after `reset()`.
+  profile starts over, as it does after `reset()`. This also happens when the
+  stop arrives before the native call starts.
 
 On macOS 27.0.1, a native `LanguageModelSession` reports `isResponding == false`
 as soon as its stream is cancelled, before it has finished cleaning up. A request
@@ -1206,6 +1213,23 @@ Add Package UI does not currently expose dependency-trait selection. Xcode app
 projects can add the desired upstream provider package directly and pass its
 `LanguageModel` to `AgentSession`; the helper product is optional and adds
 no runtime capability.
+
+### What `.transient` retries
+
+| Failure | Chat Completions | Claude | Gemini |
+| --- | --- | --- | --- |
+| 429 | Yes | Yes | Yes |
+| 500, 503 | Yes | No | No |
+| 529 | Yes | Yes | No |
+| 400, 401 | No | No | No |
+| Dropped connection | No | No | No |
+
+Chat Completions HTTP errors (429 and 5xx) are retried only when the
+`AppleUtilities` trait is enabled. Without it they are thrown after the first
+request. By default, nothing is sent again once words were shown or a tool ran.
+
+A reply that the server cuts off without an end marker arrives as a normal
+answer.
 
 ## Test without keys or Apple Intelligence
 

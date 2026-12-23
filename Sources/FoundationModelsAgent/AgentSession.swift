@@ -186,7 +186,9 @@ public actor AgentSession {
 
   /// Creates a harness around a native Xcode 27 dynamic profile.
   ///
-  /// The factory is called again for lazy checkpoint restoration and `reset()`.
+  /// The factory is called again for lazy checkpoint restoration, for `reset()`, and after a
+  /// response is stopped or times out, even if the stop arrives before the native call starts.
+  /// State kept inside the profile then starts over.
   /// Profile-owned tools remain native. Supply `toolGovernance` to authorize their native
   /// pre-execution calls without wrapping their implementations.
   public init<Profile: LanguageModelSession.DynamicProfile>(
@@ -422,6 +424,8 @@ public actor AgentSession {
     }
   }
 
+  /// Runs one response. After a stop or a timeout, the next call continues on a new native
+  /// session, and a dynamic profile is built again.
   @discardableResult
   public func respond(
     to prompt: Prompt,
@@ -464,6 +468,8 @@ public actor AgentSession {
     }
   }
 
+  /// Runs one response. After a stop or a timeout, the next call continues on a new native
+  /// session, and a dynamic profile is built again.
   @discardableResult
   public func respond(
     to prompt: String,
@@ -483,6 +489,8 @@ public actor AgentSession {
     )
   }
 
+  /// Runs one response. After a stop or a timeout, the next call continues on a new native
+  /// session, and a dynamic profile is built again.
   @discardableResult
   public func respond<Content: Generable & Sendable>(
     to prompt: Prompt,
@@ -510,6 +518,8 @@ public actor AgentSession {
     }
   }
 
+  /// Runs one response. After a stop or a timeout, the next call continues on a new native
+  /// session, and a dynamic profile is built again.
   @discardableResult
   public func respond<Content: Generable & Sendable>(
     to prompt: String,
@@ -531,6 +541,8 @@ public actor AgentSession {
     )
   }
 
+  /// Runs one response. After a stop or a timeout, the next call continues on a new native
+  /// session, and a dynamic profile is built again.
   @discardableResult
   public func respond(
     to prompt: Prompt,
@@ -558,6 +570,8 @@ public actor AgentSession {
     }
   }
 
+  /// Runs one response. After a stop or a timeout, the next call continues on a new native
+  /// session, and a dynamic profile is built again.
   @discardableResult
   public func respond(
     to prompt: String,
@@ -579,6 +593,8 @@ public actor AgentSession {
     )
   }
 
+  /// Streams one response. After a stop or a timeout, the next call continues on a new native
+  /// session, and a dynamic profile is built again.
   @discardableResult
   public func respondStreaming(
     to prompt: Prompt,
@@ -607,6 +623,8 @@ public actor AgentSession {
     }
   }
 
+  /// Streams one response. After a stop or a timeout, the next call continues on a new native
+  /// session, and a dynamic profile is built again.
   @discardableResult
   public func respondStreaming(
     to prompt: String,
@@ -628,6 +646,8 @@ public actor AgentSession {
     )
   }
 
+  /// Streams one response. After a stop or a timeout, the next call continues on a new native
+  /// session, and a dynamic profile is built again.
   @discardableResult
   public func respondStreaming<Content: Generable & Sendable>(
     to prompt: Prompt,
@@ -659,6 +679,8 @@ public actor AgentSession {
     }
   }
 
+  /// Streams one response. After a stop or a timeout, the next call continues on a new native
+  /// session, and a dynamic profile is built again.
   @discardableResult
   public func respondStreaming<Content: Generable & Sendable>(
     to prompt: String,

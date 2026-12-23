@@ -74,9 +74,8 @@ public actor FoundationModelsAgentMemoryCoordinator: AgentSessionPlugin {
       return .empty
     }
 
-    let results = try await runtime.search(query: query)
+    var results = try await runtime.search(query: query)
     guard !results.isEmpty else { return .empty }
-    let context = await runtime.format(results)
     await runtime.emit(
       .init(
         kind: .contextInjected,
@@ -84,6 +83,9 @@ public actor FoundationModelsAgentMemoryCoordinator: AgentSessionPlugin {
         attributes: ["record_count": String(results.count)]
       )
     )
+    results = try await runtime.stillDisclosable(results)
+    guard !results.isEmpty else { return .empty }
+    let context = await runtime.format(results)
     return FoundationModelsAgentPluginPreparation(
       contextBlocks: [
         FoundationModelsAgentContextBlock(
@@ -600,12 +602,6 @@ actor FoundationModelsAgentMemoryRuntime {
     var relevance: [UUID: Double] = [:]
     var disclosableIDs: Set<UUID> = []
     var candidateIDs: Set<UUID> = []
-    func disclosableRecords(ids: [UUID]) async throws -> [FoundationModelsAgentMemoryRecord] {
-      let now = Date()
-      return try await store.records(ids: ids, in: scope).filter {
-        $0.status == .active && $0.isValid(at: now) && disclosurePolicy.allows($0.sensitivity)
-      }
-    }
     // The store's lexical search first, then the optional index.
     let sources: [(any FoundationModelsAgentMemoryIndex)?] = index.map { [nil, $0] } ?? [nil]
     for source in sources {
@@ -672,7 +668,22 @@ actor FoundationModelsAgentMemoryRuntime {
         attributes: ["record_count": String(results.count)]
       )
     )
-    return results
+    return try await stillDisclosable(results)
+  }
+
+  /// Records can change while a slow observer handles an event.
+  func stillDisclosable(_ results: [FoundationModelsAgentMemorySearchResult]) async throws
+    -> [FoundationModelsAgentMemorySearchResult]
+  {
+    let currentIDs = Set(try await disclosableRecords(ids: results.map(\.id)).map(\.id))
+    return results.filter { currentIDs.contains($0.id) }
+  }
+
+  private func disclosableRecords(ids: [UUID]) async throws -> [FoundationModelsAgentMemoryRecord] {
+    let now = Date()
+    return try await store.records(ids: ids, in: scope).filter {
+      $0.status == .active && $0.isValid(at: now) && disclosurePolicy.allows($0.sensitivity)
+    }
   }
 
   func format(_ results: [FoundationModelsAgentMemorySearchResult]) -> String {
