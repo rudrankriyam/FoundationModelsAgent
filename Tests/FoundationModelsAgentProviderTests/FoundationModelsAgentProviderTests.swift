@@ -4,6 +4,8 @@ import FoundationModelsAgentProviders
 import Testing
 
 #if FOUNDATIONMODELSAGENT_APPLE_UTILITIES
+  import FoundationModelsUtilities
+
   @Suite("Apple utilities provider smoke tests")
   struct AppleUtilitiesProviderTests {
     @Test("Constructs the generic Chat Completions client without a request")
@@ -15,6 +17,16 @@ import Testing
       )
       _ = try AgentSession(model: model)
       #expect(FoundationModelsAgentProviderFeatures.appleUtilities)
+    }
+
+    @Test(
+      "The transient policy retries rate limits and server errors only",
+      arguments: [(429, true), (500, true), (503, true), (400, false), (401, false)]
+    )
+    func transientStatusCodes(statusCode: Int, retries: Bool) throws {
+      let error = ChatCompletionsLanguageModel.RequestError.httpError(
+        statusCode: statusCode, data: Data())
+      #expect(try FoundationModelsAgentRetryPolicy.transient().shouldRetry(error) == retries)
     }
   }
 #endif
