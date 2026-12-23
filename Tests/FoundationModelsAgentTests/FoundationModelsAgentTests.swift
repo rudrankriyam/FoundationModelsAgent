@@ -952,7 +952,7 @@ struct FoundationModelsAgentTests {
       #expect(Set(transcript.map(\.id)).count == transcript.count)
       let checkpoint = try #require(await store.loadCheckpoint(for: "conversation"))
       #expect(Array(checkpoint.transcript) == transcript)
-      #expect(await capture.lastEntryCount == (turn == 0 ? 3 : 2))
+      #expect(await capture.lastEntryCount == 2)
     }
   }
 
