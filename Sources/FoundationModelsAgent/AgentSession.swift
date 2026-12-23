@@ -851,8 +851,9 @@ public actor AgentSession {
         addedTo: sanitizedTranscript,
         after: runContext.activeTranscript
       )
-      let updatedAuthoritativeTranscript = appending(
-        runTranscriptEntries,
+      let updatedAuthoritativeTranscript = updatedAuthoritativeTranscript(
+        activeTranscript: sanitizedTranscript,
+        adding: runTranscriptEntries,
         to: runContext.authoritativeTranscript
       )
       authoritativeTranscript = updatedAuthoritativeTranscript
@@ -920,8 +921,9 @@ public actor AgentSession {
           addedTo: sanitized,
           after: runContext.activeTranscript
         )
-        let updatedAuthoritativeTranscript = appending(
-          failedEntries,
+        let updatedAuthoritativeTranscript = updatedAuthoritativeTranscript(
+          activeTranscript: sanitized,
+          adding: failedEntries,
           to: runContext.authoritativeTranscript
         )
         authoritativeTranscript = updatedAuthoritativeTranscript
@@ -1302,10 +1304,14 @@ public actor AgentSession {
     ]
   }
 
-  private func appending(
-    _ entries: [Transcript.Entry],
+  /// A dynamic profile owns its history and may rewrite it during a run, so its native
+  /// transcript is authoritative. Explicit sessions append to the complete transcript.
+  private func updatedAuthoritativeTranscript(
+    activeTranscript: Transcript,
+    adding entries: [Transcript.Entry],
     to transcript: Transcript
   ) -> Transcript {
+    guard sessionMode == .explicitModel else { return activeTranscript }
     var transcript = transcript
     transcript.append(contentsOf: entries)
     return transcript
@@ -1464,8 +1470,9 @@ public actor AgentSession {
         addedTo: sanitizedTranscript,
         after: runContext.activeTranscript
       )
-      let updatedAuthoritativeTranscript = appending(
-        runTranscriptEntries,
+      let updatedAuthoritativeTranscript = updatedAuthoritativeTranscript(
+        activeTranscript: sanitizedTranscript,
+        adding: runTranscriptEntries,
         to: runContext.authoritativeTranscript
       )
       authoritativeTranscript = updatedAuthoritativeTranscript
@@ -1533,8 +1540,9 @@ public actor AgentSession {
           addedTo: sanitized,
           after: runContext.activeTranscript
         )
-        let updatedAuthoritativeTranscript = appending(
-          failedEntries,
+        let updatedAuthoritativeTranscript = updatedAuthoritativeTranscript(
+          activeTranscript: sanitized,
+          adding: failedEntries,
           to: runContext.authoritativeTranscript
         )
         authoritativeTranscript = updatedAuthoritativeTranscript
@@ -1821,7 +1829,22 @@ public actor AgentSession {
     after previousTranscript: Transcript
   ) -> [Transcript.Entry] {
     let entries = Array(transcript)
-    let previousEntryCount = Array(previousTranscript).count
+    let previousEntryIDs = previousTranscript.map(\.id)
+    let previousEntryCount = previousEntryIDs.count
+    if sessionMode == .dynamicProfile,
+      !entries.prefix(previousEntryCount).map(\.id).elementsEqual(previousEntryIDs)
+    {
+      // The profile rewrote its history. A tool output takes its call's ID, which a server can
+      // repeat in later turns, so everything from this run's prompt on counts as new.
+      let previousIDs = Set(previousEntryIDs)
+      let promptIndex =
+        entries.lastIndex { entry in
+          if case .prompt = entry { true } else { false }
+        } ?? entries.endIndex
+      return entries.enumerated().filter { index, entry in
+        index >= promptIndex || !previousIDs.contains(entry.id)
+      }.map(\.element)
+    }
     guard entries.count >= previousEntryCount else { return entries }
     return Array(entries.dropFirst(previousEntryCount))
   }

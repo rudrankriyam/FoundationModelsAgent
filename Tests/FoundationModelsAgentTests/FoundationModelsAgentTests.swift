@@ -81,6 +81,32 @@ private struct TestDynamicProfile: LanguageModelSession.DynamicProfile {
   }
 }
 
+private actor PluginEntryCapture: AgentSessionPlugin {
+  nonisolated let identifier = "entry-capture"
+  private(set) var lastEntries: [Transcript.Entry] = []
+  var lastEntryCount: Int { lastEntries.count }
+
+  func didComplete(
+    _ completion: FoundationModelsAgentPluginCompletion
+  ) async throws -> [FoundationModelsAgentPluginEvent] {
+    lastEntries = completion.transcriptEntries
+    return []
+  }
+}
+
+/// Replaces its history with the current prompt once it passes `entryThreshold`.
+private struct CompactingHistoryModifier: LanguageModelSession.DynamicProfileModifier {
+  let entryThreshold: Int
+  @SessionProperty(\.history) var history
+
+  func body(content: Content) -> some LanguageModelSession.DynamicProfile {
+    content.onPrompt {
+      guard history.count > entryThreshold, let prompt = history.last else { return }
+      history = [prompt]
+    }
+  }
+}
+
 private struct TestToolDynamicProfile: LanguageModelSession.DynamicProfile {
   let model: RecordedLanguageModel
   let tool: EchoTool
@@ -924,6 +950,71 @@ struct FoundationModelsAgentTests {
 
     #expect(response.content.value == "typed")
     #expect(await partials.value >= 1)
+  }
+
+  @Test("A profile that compacts its history also compacts the transcript and checkpoint")
+  func profileCompactionReplacesTranscript() async throws {
+    let store = InMemoryCheckpointStore()
+    let capture = PluginEntryCapture()
+    let model = RecordedLanguageModel(steps: (0..<9).map { .response(text: "answer \($0)") })
+    let session = try AgentSession(
+      checkpointCompatibilityID: "compacting-v1",
+      checkpointStore: store,
+      checkpointKey: "conversation",
+      plugins: [capture]
+    ) {
+      TestDynamicProfile(model: model)
+        .modifier(CompactingHistoryModifier(entryThreshold: 4))
+    }
+
+    for turn in 0..<9 {
+      _ = try await session.respond(to: "question \(turn)")
+      let transcript = Array(try await session.transcript())
+      #expect(transcript.count <= 7)
+      #expect(Set(transcript.map(\.id)).count == transcript.count)
+      let checkpoint = try #require(await store.loadCheckpoint(for: "conversation"))
+      #expect(Array(checkpoint.transcript) == transcript)
+      #expect(await capture.lastEntryCount == 2)
+    }
+  }
+
+  @Test(
+    "Profile runs report their tool output when a server repeats its call IDs",
+    arguments: [false, true], [100, 6]
+  )
+  func profileRunsWithRepeatedToolCallIDs(streaming: Bool, compactionThreshold: Int) async throws {
+    let capture = PluginEntryCapture()
+    let model = RecordedLanguageModel(
+      steps: (0..<3).flatMap { turn in
+        [
+          .toolCall(id: "call_0", name: "echo", argumentsJSON: #"{"value":"turn"}"#),
+          .response(text: "answer \(turn)"),
+        ]
+      })
+    let session = try AgentSession(
+      checkpointCompatibilityID: "repeated-call-ids-v1", plugins: [capture]
+    ) {
+      TestToolDynamicProfile(model: model, tool: EchoTool(counter: InvocationCounter()))
+        .modifier(CompactingHistoryModifier(entryThreshold: compactionThreshold))
+    }
+
+    for turn in 0..<3 {
+      if streaming {
+        _ = try await session.respondStreaming(to: Prompt("question \(turn)")) { _ in }
+      } else {
+        _ = try await session.respond(to: "question \(turn)")
+      }
+      let kinds = await capture.lastEntries.compactMap { entry -> String? in
+        switch entry {
+        case .prompt: "prompt"
+        case .toolCalls: "toolCalls"
+        case .toolOutput: "toolOutput"
+        case .response: "response"
+        default: nil
+        }
+      }
+      #expect(kinds == ["prompt", "toolCalls", "toolOutput", "response"])
+    }
   }
 
   @Test("Restores a versioned native transcript checkpoint")

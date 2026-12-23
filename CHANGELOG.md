@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- In profile mode, a checkpoint saved by 0.6.0 still loads as it was, repeated
+  instructions included. At the first message that triggers compaction,
+  `transcript()` and the checkpoint shrink to the instructions, the summary
+  with your new prompt, and the reply, so older messages are no longer in
+  `transcript()`.
+
 ## 0.6.0 - 2026-11-28
 
 - Cancelled responses stop before sending another model request, including
