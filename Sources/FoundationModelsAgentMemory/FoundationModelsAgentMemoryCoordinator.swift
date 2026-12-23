@@ -598,12 +598,38 @@ actor FoundationModelsAgentMemoryRuntime {
     )
 
     var relevance: [UUID: Double] = [:]
-    let lexical = try await store.lexicalSearch(query: query, in: scope, limit: overfetch)
-    merge(lexical, into: &relevance)
+    var disclosable: [UUID: FoundationModelsAgentMemoryRecord] = [:]
+    var candidateIDs: Set<UUID> = []
+    let now = Date()
+    func collect(
+      _ search: (Int) async throws -> [FoundationModelsAgentMemorySearchCandidate]
+    ) async throws {
+      var limit = overfetch
+      var previousCount = 0
+      while true {
+        let candidates = try await search(limit)
+        let records = try await store.records(ids: candidates.map(\.id), in: scope).filter {
+          $0.status == .active && $0.isValid(at: now) && disclosurePolicy.allows($0.sensitivity)
+        }
+        for record in records { disclosable[record.id] = record }
+        candidateIDs.formUnion(candidates.map(\.id))
+        merge(candidates.filter { disclosable[$0.id] != nil }, into: &relevance)
+
+        let (nextLimit, overflow) = limit.multipliedReportingOverflow(by: 4)
+        guard Set(records.map(\.id)).count < maximum, candidates.count >= limit,
+          candidates.count > previousCount, !overflow
+        else {
+          return
+        }
+        previousCount = candidates.count
+        limit = nextLimit
+      }
+    }
+
+    try await collect { try await store.lexicalSearch(query: query, in: scope, limit: $0) }
     if let index {
       do {
-        let indexed = try await index.search(query: query, in: scope, limit: overfetch)
-        merge(indexed, into: &relevance)
+        try await collect { try await index.search(query: query, in: scope, limit: $0) }
       } catch {
         await emit(
           .init(
@@ -618,20 +644,7 @@ actor FoundationModelsAgentMemoryRuntime {
       }
     }
 
-    let orderedIDs = relevance.keys.sorted {
-      let left = relevance[$0, default: 0]
-      let right = relevance[$1, default: 0]
-      if left != right { return left > right }
-      return $0.uuidString < $1.uuidString
-    }
-    let now = Date()
-    let canonical = try await store.records(ids: orderedIDs, in: scope)
-    let filtered = canonical.filter {
-      $0.status == .active
-        && $0.isValid(at: now)
-        && disclosurePolicy.allows($0.sensitivity)
-    }
-    let results = filtered.map {
+    let results = disclosable.values.map {
       FoundationModelsAgentMemorySearchResult(record: $0, relevance: relevance[$0.id, default: 0])
     }.sorted(by: Self.resultsBefore).prefix(maximum).map { $0 }
 
@@ -640,8 +653,8 @@ actor FoundationModelsAgentMemoryRuntime {
         kind: .retrievalFiltered,
         scope: scope,
         attributes: [
-          "candidate_count": String(orderedIDs.count),
-          "filtered_count": String(orderedIDs.count - filtered.count),
+          "candidate_count": String(candidateIDs.count),
+          "filtered_count": String(candidateIDs.count - disclosable.count),
         ]
       )
     )
