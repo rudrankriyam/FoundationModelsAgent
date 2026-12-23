@@ -255,6 +255,7 @@ public actor BackgroundAgentTaskCoordinator {
     var updatedRecords = records
     updatedRecords[record.id] = record
     holdsPersistenceAccess = false
+    settlementFailures[record.id] = nil
     try await commit(records: updatedRecords, nextSequence: nextSequence + 1)
     do {
       try await scheduleEligibleTasks()

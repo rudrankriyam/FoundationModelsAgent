@@ -914,6 +914,55 @@ struct FoundationModelsAgentBackgroundTaskTests {
     #expect(await coordinator.record(for: id) == nil)
   }
 
+  @Test("A task that reuses an ID does not inherit the save failure of the old one")
+  func reusedIDStartsWithoutFailure() async throws {
+    let oldGate = ExecutionGate()
+    let nextGate = ExecutionGate()
+    // Saves 1 to 3 submit and start the old task. The fourth is its approval state.
+    let coordinator = try BackgroundAgentTaskCoordinator(
+      store: FailingSaveBackgroundAgentTaskStore(failingSaveNumbers: [4]),
+      configuration: BackgroundAgentTaskCoordinatorConfiguration(maximumConcurrentTasks: 1)
+    ) { task, context in
+      guard task.prompt == "old" else {
+        await nextGate.run(task)
+        return try successfulOutcome(for: task)
+      }
+      do {
+        try await context.markAwaitingApproval()
+      } catch {
+        await oldGate.run(task)
+        throw error
+      }
+      return try successfulOutcome(for: task)
+    }
+    // The old task's timeout notices the cancellation late, so its save error is reported first.
+    let isFirst = Mutex(true)
+    let lateTimeout: @Sendable (Duration) async throws -> Void = { duration in
+      let isOldTask = isFirst.withLock { first in
+        defer { first = false }
+        return first
+      }
+      guard isOldTask else { return try await Task.sleep(for: duration) }
+      await Task { try? await Task.sleep(for: .milliseconds(300)) }.value
+    }
+    let id = try await FoundationModelsAgentTimeoutClock.$sleep.withValue(lateTimeout) {
+      try await coordinator.submit(makeRequest(prompt: "old"))
+    }
+    await oldGate.waitForStartedCount(1)
+    try await coordinator.cancel(id)
+    #expect(try await coordinator.removeSettledTasks() == [id])
+    _ = try await coordinator.submit(makeRequest(prompt: "next"))
+    await oldGate.releaseAll()
+    await nextGate.waitForStartedCount(1)
+
+    // "next" holds the only slot, so the reused ID stays queued.
+    _ = try await coordinator.submit(makeRequest(id: id, prompt: "again"))
+    let waiter = Task { try await coordinator.waitForSettlement(of: id) }
+    waiter.cancel()
+    await #expect(throws: CancellationError.self) { try await waiter.value }
+    await nextGate.releaseAll()
+  }
+
   @Test("A removed task's ID is refused until its old execution has finished")
   func refusesIDOfUnwindingTask() async throws {
     let gate = ExecutionGate()
