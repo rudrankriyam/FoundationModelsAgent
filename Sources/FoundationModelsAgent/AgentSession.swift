@@ -1329,16 +1329,17 @@ public actor AgentSession {
         attributes: ["attempt": String(attempt)]
       )
       do {
-        guard let timeout = configuration.responseTimeout else {
+        let respond: @Sendable () async throws -> NativeResponseBox<Content> = { [session] in
           try Task.checkCancellation()
-          return try await operation(session)
+          return try await withAbandonableTask {
+            NativeResponseBox(try await operation(session))
+          }
+        }
+        guard let timeout = configuration.responseTimeout else {
+          return try await respond().response
         }
         do {
-          let box = try await withFoundationModelsAgentTimeout(timeout) { [session] in
-            try Task.checkCancellation()
-            return NativeResponseBox(try await operation(session))
-          }
-          return box.response
+          return try await withFoundationModelsAgentTimeout(timeout, operation: respond).response
         } catch is FoundationModelsAgentTimeoutMarker {
           throw FoundationModelsAgentError.responseTimedOut
         }

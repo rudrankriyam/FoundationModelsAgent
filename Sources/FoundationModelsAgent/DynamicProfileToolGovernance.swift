@@ -245,6 +245,9 @@
 
     func authorize(_ call: Transcript.ToolCall) async throws {
       try Task.checkCancellation()
+      guard AgentSessionExecutionContext.belongs(to: activeRunID) else {
+        throw FoundationModelsAgentError.noActiveRun
+      }
       guard let manifest = configuration.registry.manifest(named: call.toolName) else {
         let error = DynamicProfileToolGovernanceError.unknownTool(toolName: call.toolName)
         await record(call: call, kind: .profileToolDenied, error: error)
@@ -339,7 +342,11 @@
       message: String? = nil,
       error: (any Error)? = nil
     ) async {
-      guard let activeRunID, let recorder else { return }
+      guard let activeRunID, let recorder,
+        AgentSessionExecutionContext.belongs(to: activeRunID)
+      else {
+        return
+      }
       var attributes = [
         "native_call_id": call.id,
         "tool": call.toolName,

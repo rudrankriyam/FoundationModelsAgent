@@ -253,7 +253,7 @@ actor FoundationModelsAgentToolRuntime {
   }
 
   func reserveCall() throws -> UUID {
-    guard let currentRunID else {
+    guard let currentRunID, AgentSessionExecutionContext.belongs(to: currentRunID) else {
       throw FoundationModelsAgentError.noActiveRun
     }
     if let currentMaximumCallsPerRun, callCount >= currentMaximumCallsPerRun {
@@ -269,7 +269,7 @@ actor FoundationModelsAgentToolRuntime {
   }
 
   func activeRunID() -> UUID? {
-    currentRunID
+    AgentSessionExecutionContext.belongs(to: currentRunID) ? currentRunID : nil
   }
 
   private static func minimum(_ first: Int?, _ second: Int?) -> Int? {
@@ -431,6 +431,32 @@ struct FoundationModelsAgentAnyTool: Sendable {
 }
 
 struct FoundationModelsAgentTimeoutMarker: Error, Sendable {}
+
+/// Runs `operation` and stops waiting for it soon after cancellation.
+///
+/// `LanguageModelSession.respond` waits for a running tool even when that tool ignores
+/// cancellation. The grace period lets tools that do stop finish their audit events.
+func withAbandonableTask<Value: Sendable>(
+  gracePeriod: Duration = .milliseconds(250),
+  operation: @escaping @Sendable () async throws -> Value
+) async throws -> Value {
+  let (results, continuation) = AsyncStream<Result<Value, any Error>>.makeStream()
+  let task = Task { try await operation() }
+  Task { continuation.yield(await task.result) }
+  let result = await withTaskCancellationHandler {
+    await Task { () -> Result<Value, any Error> in
+      for await result in results { return result }
+      return .failure(CancellationError())
+    }.value
+  } onCancel: {
+    task.cancel()
+    Task {
+      try? await Task.sleep(for: gracePeriod)
+      continuation.yield(.failure(CancellationError()))
+    }
+  }
+  return try result.get()
+}
 
 func withFoundationModelsAgentTimeout<Value: Sendable>(
   _ duration: Duration,

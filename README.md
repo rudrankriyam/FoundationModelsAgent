@@ -1075,7 +1075,9 @@ tool begins, preventing duplicate UI output or side effects.
 
 Cancelling a response, or reaching `responseTimeout`, leaves the native session
 behind and continues on a new one with the finished turns, instructions, and
-tools. The next message therefore works even while the model is still stopping.
+tools. The next message therefore works even while the old request is still
+stopping. A tool that ignores cancellation keeps running in the background. Its
+late result does not reach the transcript, events, or checkpoint.
 
 - With the default `.revert` policy, the next message sees nothing of the
   stopped turn: not its prompt, partial reply, or tool calls. A tool that
