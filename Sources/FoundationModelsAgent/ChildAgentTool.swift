@@ -411,6 +411,11 @@ struct AgentSessionExecutionContextValue: Sendable {
 
 enum AgentSessionExecutionContext {
   @TaskLocal static var current: AgentSessionExecutionContextValue?
+
+  /// False for a tool that an interrupted run left behind and that is still running.
+  static func belongs(to runID: UUID?) -> Bool {
+    current.map { $0.lineage.runID.rawValue == runID } ?? true
+  }
 }
 
 private func makeChildProfileSession<
