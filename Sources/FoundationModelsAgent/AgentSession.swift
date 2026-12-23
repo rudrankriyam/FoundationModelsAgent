@@ -259,7 +259,7 @@ public actor AgentSession {
             try AgentSessionExecutionContext.checkAttempt(of: runID)
           }
           .onToolOutput { call, _ in
-            guard let runID = await runtime.activeRunID() else { throw CancellationError() }
+            guard let runID = await runtime.outputRunID() else { throw CancellationError() }
             await recorder.record(
               runID: runID,
               kind: .nativeToolOutputRecorded,
@@ -270,6 +270,7 @@ public actor AgentSession {
                 "tool": call.toolName,
               ]
             )
+            try AgentSessionExecutionContext.checkAttempt(of: runID)
           }
         return LanguageModelSession(
           profile: governedProfile,
@@ -293,7 +294,7 @@ public actor AgentSession {
           try AgentSessionExecutionContext.checkAttempt(of: runID)
         }
         .onToolOutput { call, _ in
-          guard let runID = await runtime.activeRunID() else { throw CancellationError() }
+          guard let runID = await runtime.outputRunID() else { throw CancellationError() }
           await recorder.record(
             runID: runID,
             kind: .nativeToolOutputRecorded,
@@ -304,6 +305,7 @@ public actor AgentSession {
               "tool": call.toolName,
             ]
           )
+          try AgentSessionExecutionContext.checkAttempt(of: runID)
         }
       return LanguageModelSession(
         profile: observedProfile,
@@ -838,7 +840,8 @@ public actor AgentSession {
     let executionContext = AgentSessionExecutionContextValue(
       lineage: lineage,
       childBudget: ChildAgentInvocationBudget(),
-      maximumChildDepth: inheritedMaximumDepth
+      maximumChildDepth: inheritedMaximumDepth,
+      attempt: AgentSessionExecutionContext.makeAttempt(for: lineage)
     )
 
     do {
@@ -1354,7 +1357,7 @@ public actor AgentSession {
     let retryPolicy = configuration.retryPolicy
     var session = session
     for attempt in 1...retryPolicy.maximumAttempts {
-      let modelAttempt = AgentModelAttempt()
+      let modelAttempt = AgentModelAttempt(parent: AgentSessionExecutionContext.current?.attempt)
       await recorder.record(
         runID: runID,
         kind: .modelAttemptStarted,
@@ -1364,8 +1367,13 @@ public actor AgentSession {
       do {
         let respond: @Sendable () async throws -> NativeResponseBox<Content> = { [session] in
           try Task.checkCancellation()
-          return try await withAbandonableTask {
-            NativeResponseBox(try await operation(session))
+          // Ends the attempt at once, not when the request has unwound.
+          return try await withTaskCancellationHandler {
+            try await withAbandonableTask {
+              NativeResponseBox(try await operation(session))
+            }
+          } onCancel: {
+            modelAttempt.end()
           }
         }
         guard let timeout = configuration.responseTimeout else {
@@ -1468,7 +1476,8 @@ public actor AgentSession {
     let executionContext = AgentSessionExecutionContextValue(
       lineage: lineage,
       childBudget: ChildAgentInvocationBudget(),
-      maximumChildDepth: AgentSessionExecutionContext.current?.maximumChildDepth ?? .max
+      maximumChildDepth: AgentSessionExecutionContext.current?.maximumChildDepth ?? .max,
+      attempt: AgentSessionExecutionContext.makeAttempt(for: lineage)
     )
     do {
       let nativeMetadata = try Self.nativeMetadata(metadata)
@@ -1623,7 +1632,7 @@ public actor AgentSession {
     let retryPolicy = configuration.retryPolicy
     var session = session
     for attempt in 1...retryPolicy.maximumAttempts {
-      let modelAttempt = AgentModelAttempt()
+      let modelAttempt = AgentModelAttempt(parent: AgentSessionExecutionContext.current?.attempt)
       await recorder.record(
         runID: runID,
         kind: .modelAttemptStarted,
@@ -1650,15 +1659,18 @@ public actor AgentSession {
           }
           return NativeStreamSnapshotBox(lastSnapshot)
         }
+        let consumeUntilCancelled: @Sendable () async throws -> NativeStreamSnapshotBox<Content> = {
+          try await withTaskCancellationHandler(operation: consume) { modelAttempt.end() }
+        }
 
         guard let timeout = configuration.responseTimeout else {
           return try await AgentSessionExecutionContext.withAttempt(modelAttempt) {
-            try await consume()
+            try await consumeUntilCancelled()
           }.snapshot
         }
         do {
           return try await AgentSessionExecutionContext.withAttempt(modelAttempt) {
-            try await withFoundationModelsAgentTimeout(timeout, operation: consume)
+            try await withFoundationModelsAgentTimeout(timeout, operation: consumeUntilCancelled)
           }.snapshot
         } catch is FoundationModelsAgentTimeoutMarker {
           throw FoundationModelsAgentError.responseTimedOut

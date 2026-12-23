@@ -163,6 +163,105 @@ struct InterruptedRequestTests {
   }
 
   @Test(
+    "A timed-out attempt cannot call a tool while its request unwinds", arguments: [false, true])
+  func callWhileUnwinding(streaming: Bool) async throws {
+    let model = LingeringModel(answersFirst: streaming)
+    defer { model.state.release() }
+    let session = try makeSession(
+      model, usesProfile: false, configuration: .init(responseTimeout: .seconds(60)))
+    let (expiry, expire) = AsyncStream<Void>.makeStream()
+    let (partials, partial) = AsyncStream<Void>.makeStream()
+    let (handled, finishHandling) = AsyncStream<Void>.makeStream()
+    let untilExpired: @Sendable (Duration) async throws -> Void = { _ in
+      for await _ in expiry { return }
+    }
+    let run = Task {
+      try await FoundationModelsAgentTimeoutClock.$sleep.withValue(untilExpired) {
+        guard streaming else { return try await session.respond(to: "Go").content }
+        // The partial handler holds the stream open. `respond` waits for its request.
+        return try await session.respondStreaming(to: Prompt("Go")) { _ in
+          partial.yield()
+          await Task { for await _ in handled {} }.value
+        }.content
+      }
+    }
+    await model.state.waitForFirstRequest()
+    if streaming { for await _ in partials { break } }
+    let context = try #require(model.state.contexts.first ?? nil)
+    let governed = try await GovernedCalls(lineage: context.lineage)
+
+    expire.yield()
+    try await Task.sleep(for: .milliseconds(50))
+    await AgentSessionExecutionContext.$current.withValue(context) {
+      await #expect(throws: (any Error).self) { try await governed.callTool() }
+      await #expect(throws: (any Error).self) { try await governed.callInProfile() }
+    }
+    #expect(governed.toolRuns == 0)
+
+    finishHandling.finish()
+    await #expect(throws: (any Error).self) { try await run.value }
+  }
+
+  @Test(
+    "The output of a profile tool is recorded when its attempt has ended", arguments: [false, true])
+  func outputAfterAttempt(governed: Bool) async throws {
+    let tool = CountedTool { AgentSessionExecutionContext.current?.attempt.end() }
+    let model = RecordedLanguageModel(steps: [
+      .toolCall(name: tool.name, argumentsJSON: #"{"value":"x"}"#), .response(text: "done"),
+    ])
+    let session = try AgentSession(
+      checkpointCompatibilityID: "output-v1",
+      toolGovernance: governed
+        ? .init(trusting: DynamicProfileToolRegistry(tools: [tool])) : nil
+    ) {
+      LanguageModelSession.Profile { tool }.model(model)
+    }
+
+    await #expect(throws: (any Error).self) { try await session.respond(to: "Go") }
+
+    let events = try #require(await session.lastRun()).events.map(\.kind)
+    #expect(events.contains(.nativeToolOutputRecorded))
+    #expect(model.recorder.capturedTranscripts().count == 1)
+  }
+
+  @Test("A child consultation ends with its parent's attempt, an independent session does not")
+  func nestedSessions() async throws {
+    let parent = AgentSessionExecutionContextValue(
+      lineage: .root(), childBudget: ChildAgentInvocationBudget(), maximumChildDepth: .max)
+    let calls = ToolRunCount()
+    let tool = CountedTool { calls.value.withLock { $0 += 1 } }
+    let makeSession: @Sendable () throws -> AgentSession = {
+      try AgentSession(
+        model: RecordedLanguageModel(steps: [
+          .toolCall(name: tool.name, argumentsJSON: #"{"value":"x"}"#), .response(text: "done"),
+        ]),
+        tools: [tool],
+        toolConfiguration: .init(
+          policy: ApprovalRequiredToolPolicy(
+            provider: ClosureFoundationModelsAgentApprovalProvider { _ in
+              parent.attempt.end()
+              return .approve
+            }))
+      )
+    }
+    let definition = try ChildAgentDefinition(
+      identifier: "nested_child", description: "Uses a tool."
+    ) { _ in
+      try makeSession()
+    }
+    let consultation = ChildAgentTool(definition: definition)
+
+    try await AgentSessionExecutionContext.$current.withValue(parent) {
+      let result = try await consultation.call(arguments: ChildAgentRequest(task: "Go"))
+      #expect(result.status != .succeeded)
+      #expect(calls.value.withLock { $0 } == 0)
+
+      #expect(try await makeSession().respond(to: "Go").content == "done")
+      #expect(calls.value.withLock { $0 } == 1)
+    }
+  }
+
+  @Test(
     "Stopping does not wait for a tool that ignores cancellation, and its late result is dropped",
     arguments: [false, true], [false, true]
   )
@@ -266,6 +365,7 @@ private func prompts(in transcript: Transcript) -> [String] {
 /// Its first request ignores cancellation and stays open until the test releases it.
 private struct LingeringModel: LanguageModel {
   var callsTool = false
+  var answersFirst = false
   let state = LingeringModelState()
   let capabilities = LanguageModelCapabilities([.guidedGeneration, .toolCalling])
   var executorConfiguration: LingeringExecutor.Configuration { .init(state: state) }
@@ -436,6 +536,10 @@ private struct LingeringExecutor: LanguageModelExecutor {
           )
         )
       )
+      return
+    }
+    if model.answersFirst {
+      await channel.send(.response(action: .appendText("first", tokenCount: 1)))
       return
     }
     await state.linger()

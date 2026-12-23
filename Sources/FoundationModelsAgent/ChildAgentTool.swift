@@ -413,8 +413,12 @@ struct AgentSessionExecutionContextValue: Sendable {
 
 /// One model attempt of a run. An attempt that timed out can still ask for a tool during the next.
 final class AgentModelAttempt: Sendable {
+  private let parent: AgentModelAttempt?
   private let ended = Mutex(false)
-  var isCurrent: Bool { !ended.withLock { $0 } }
+
+  init(parent: AgentModelAttempt? = nil) { self.parent = parent }
+
+  var isCurrent: Bool { !ended.withLock { $0 } && parent?.isCurrent ?? true }
   func end() { ended.withLock { $0 = true } }
 }
 
@@ -424,6 +428,12 @@ enum AgentSessionExecutionContext {
   /// False for a tool that an interrupted run or attempt left behind and that is still running.
   static func belongs(to runID: UUID?) -> Bool {
     isRun(runID) && current?.attempt.isCurrent ?? true
+  }
+
+  /// A child consultation ends with the attempt that started it. A session with a lineage of its
+  /// own, such as a background task submitted by a tool, does not.
+  static func makeAttempt(for lineage: AgentRunLineage) -> AgentModelAttempt {
+    AgentModelAttempt(parent: isRun(lineage.runID.rawValue) ? current?.attempt : nil)
   }
 
   static func isRun(_ runID: UUID?) -> Bool {
@@ -584,7 +594,8 @@ public struct ChildAgentTool: Tool {
           AgentSessionExecutionContextValue(
             lineage: lineage,
             childBudget: ChildAgentInvocationBudget(),
-            maximumChildDepth: effectiveMaximumDepth
+            maximumChildDepth: effectiveMaximumDepth,
+            attempt: AgentModelAttempt(parent: inheritedContext?.attempt)
           )
         ) {
           try await session.respondForChild(
