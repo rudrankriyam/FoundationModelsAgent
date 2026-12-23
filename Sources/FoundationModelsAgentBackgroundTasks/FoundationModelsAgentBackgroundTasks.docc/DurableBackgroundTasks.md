@@ -1,5 +1,7 @@
 # Durable Background Tasks
 
+> **Experimental:** This module can change its API and stored format in a minor release.
+
 `FoundationModelsAgentBackgroundTasks` stores enough scheduler state to decide
 what may run after an app restart. It does not own a model protocol, transcript
 format, provider layer, or agent loop. An app passes each record to a
