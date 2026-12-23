@@ -33,8 +33,6 @@ public actor AgentSession {
   private var mostRecentRun: FoundationModelsAgentRun?
   private var hasActiveOperation = false
   private var pendingCheckpointRestoreFound: Bool?
-  private var unsettledSession: LanguageModelSession?
-  private var nativeSettlementTimeout: Duration = .seconds(5)
 
   public init<Model: LanguageModel>(
     model: Model,
@@ -838,13 +836,14 @@ public actor AgentSession {
       ) {
         try await responseWithRetry(
           session: runContext.session,
+          activeTranscript: runContext.activeTranscript,
           runID: runID,
           operation: { try await operation($0, preparedPrompt, nativeMetadata) }
         )
       }
       let usage = FoundationModelsAgentUsage(nativeResponse.usage)
       let sanitizedTranscript = try await sanitizeCompletedTranscript(
-        runContext.session.transcript,
+        (nativeSession ?? runContext.session).transcript,
         fallback: runContext.activeTranscript,
         context: pluginContext,
         runID: runID
@@ -908,11 +907,11 @@ public actor AgentSession {
     } catch {
       if !committedTranscript {
         let sanitized =
-          if startedInference, !runContext.session.isResponding {
-            await sanitizeFailedTranscript(
-              runContext.session.transcript,
-              fallback: runContext.activeTranscript,
-              context: pluginContext,
+          if startedInference {
+            await recoverFailedTranscript(
+              from: runContext,
+              error: error,
+              pluginContext: pluginContext,
               runID: runID
             )
           } else {
@@ -927,7 +926,6 @@ public actor AgentSession {
           to: runContext.authoritativeTranscript
         )
         authoritativeTranscript = updatedAuthoritativeTranscript
-        installSession(transcript: sanitized, ifNeededFor: pluginContext)
         if configuration.savesTranscriptAfterFailedResponse {
           await persistAfterFailedResponse(
             transcript: updatedAuthoritativeTranscript,
@@ -1315,12 +1313,14 @@ public actor AgentSession {
 
   private func responseWithRetry<Content: Generable & Sendable>(
     session: LanguageModelSession,
+    activeTranscript: Transcript,
     runID: UUID,
     operation:
       @escaping @Sendable (LanguageModelSession) async throws ->
       LanguageModelSession.Response<Content>
   ) async throws -> LanguageModelSession.Response<Content> {
     let retryPolicy = configuration.retryPolicy
+    var session = session
     for attempt in 1...retryPolicy.maximumAttempts {
       await recorder.record(
         runID: runID,
@@ -1334,7 +1334,7 @@ public actor AgentSession {
           return try await operation(session)
         }
         do {
-          let box = try await withFoundationModelsAgentTimeout(timeout) {
+          let box = try await withFoundationModelsAgentTimeout(timeout) { [session] in
             try Task.checkCancellation()
             return NativeResponseBox(try await operation(session))
           }
@@ -1343,7 +1343,6 @@ public actor AgentSession {
           throw FoundationModelsAgentError.responseTimedOut
         }
       } catch {
-        let nativeSessionSettled = await waitForNativeSettlement(of: session)
         await recorder.record(
           runID: runID,
           kind: .modelAttemptFailed,
@@ -1357,8 +1356,7 @@ public actor AgentSession {
         let startedToolInvocation = await toolRuntime.hasStartedToolInvocation(runID: runID)
         let mayRetryAfterTools =
           !startedToolInvocation || configuration.allowsRetryAfterToolInvocation
-        guard nativeSessionSettled,
-          !Task.isCancelled,
+        guard !Task.isCancelled,
           !(error is CancellationError),
           attempt < retryPolicy.maximumAttempts,
           mayRetryAfterTools,
@@ -1372,6 +1370,9 @@ public actor AgentSession {
           message: "Native model retry scheduled.",
           attributes: ["next_attempt": String(attempt + 1)]
         )
+        if wasInterrupted(error, on: session) {
+          session = replaceNativeSession(with: activeTranscript)
+        }
         if retryPolicy.delay > .zero {
           try await Task.sleep(for: retryPolicy.delay)
         }
@@ -1451,6 +1452,7 @@ public actor AgentSession {
       ) {
         try await streamWithRetry(
           session: runContext.session,
+          activeTranscript: runContext.activeTranscript,
           runID: runID,
           makeStream: { makeStream($0, preparedPrompt, nativeMetadata) },
           onPartialResponse: onPartialResponse
@@ -1459,7 +1461,7 @@ public actor AgentSession {
       let content = try Content(lastSnapshot.rawContent)
       let usage = FoundationModelsAgentUsage(lastSnapshot.usage)
       let sanitizedTranscript = try await sanitizeCompletedTranscript(
-        runContext.session.transcript,
+        (nativeSession ?? runContext.session).transcript,
         fallback: runContext.activeTranscript,
         context: pluginContext,
         runID: runID
@@ -1523,11 +1525,11 @@ public actor AgentSession {
     } catch {
       if !committedTranscript {
         let sanitized =
-          if startedInference, !runContext.session.isResponding {
-            await sanitizeFailedTranscript(
-              runContext.session.transcript,
-              fallback: runContext.activeTranscript,
-              context: pluginContext,
+          if startedInference {
+            await recoverFailedTranscript(
+              from: runContext,
+              error: error,
+              pluginContext: pluginContext,
               runID: runID
             )
           } else {
@@ -1542,7 +1544,6 @@ public actor AgentSession {
           to: runContext.authoritativeTranscript
         )
         authoritativeTranscript = updatedAuthoritativeTranscript
-        installSession(transcript: sanitized, ifNeededFor: pluginContext)
         if configuration.savesTranscriptAfterFailedResponse {
           await persistAfterFailedResponse(
             transcript: updatedAuthoritativeTranscript,
@@ -1570,6 +1571,7 @@ public actor AgentSession {
 
   private func streamWithRetry<Content: Generable & Sendable>(
     session: LanguageModelSession,
+    activeTranscript: Transcript,
     runID: UUID,
     makeStream:
       @escaping @Sendable (LanguageModelSession) -> LanguageModelSession.ResponseStream<Content>,
@@ -1578,6 +1580,7 @@ public actor AgentSession {
   ) async throws -> LanguageModelSession.ResponseStream<Content>.Snapshot
   where Content.PartiallyGenerated: Sendable {
     let retryPolicy = configuration.retryPolicy
+    var session = session
     for attempt in 1...retryPolicy.maximumAttempts {
       await recorder.record(
         runID: runID,
@@ -1588,6 +1591,7 @@ public actor AgentSession {
       let state = StreamAttemptState()
       do {
         let consume: @Sendable () async throws -> NativeStreamSnapshotBox<Content> = {
+          [session] in
           try Task.checkCancellation()
           let stream = makeStream(session)
           var lastSnapshot: LanguageModelSession.ResponseStream<Content>.Snapshot?
@@ -1597,27 +1601,23 @@ public actor AgentSession {
             lastSnapshot = snapshot
             await onPartialResponse(snapshot.content, snapshot.rawContent)
           }
+          // A cancelled native stream can end without throwing.
+          try Task.checkCancellation()
           guard let lastSnapshot else {
             throw FoundationModelsAgentError.streamFinishedWithoutResponse
           }
           return NativeStreamSnapshotBox(lastSnapshot)
         }
 
-        let snapshot: LanguageModelSession.ResponseStream<Content>.Snapshot
-        if let timeout = configuration.responseTimeout {
-          do {
-            snapshot = try await withFoundationModelsAgentTimeout(timeout, operation: consume)
-              .snapshot
-          } catch is FoundationModelsAgentTimeoutMarker {
-            throw FoundationModelsAgentError.responseTimedOut
-          }
-        } else {
-          snapshot = try await consume().snapshot
+        guard let timeout = configuration.responseTimeout else {
+          return try await consume().snapshot
         }
-        _ = await waitForNativeSettlement(of: session)
-        return snapshot
+        do {
+          return try await withFoundationModelsAgentTimeout(timeout, operation: consume).snapshot
+        } catch is FoundationModelsAgentTimeoutMarker {
+          throw FoundationModelsAgentError.responseTimedOut
+        }
       } catch {
-        let nativeSessionSettled = await waitForNativeSettlement(of: session)
         let emittedSnapshot = await state.emittedSnapshot
         let startedToolInvocation = await toolRuntime.hasStartedToolInvocation(runID: runID)
         await recorder.record(
@@ -1633,8 +1633,7 @@ public actor AgentSession {
         )
         let mayRetryAfterTools =
           !startedToolInvocation || configuration.allowsRetryAfterToolInvocation
-        guard nativeSessionSettled,
-          !Task.isCancelled,
+        guard !Task.isCancelled,
           !(error is CancellationError),
           attempt < retryPolicy.maximumAttempts,
           !emittedSnapshot,
@@ -1649,6 +1648,9 @@ public actor AgentSession {
           message: "Native model stream retry scheduled.",
           attributes: ["next_attempt": String(attempt + 1)]
         )
+        if wasInterrupted(error, on: session) {
+          session = replaceNativeSession(with: activeTranscript)
+        }
         if retryPolicy.delay > .zero {
           try await Task.sleep(for: retryPolicy.delay)
         }
@@ -1657,25 +1659,46 @@ public actor AgentSession {
     preconditionFailure("Retry policy must execute at least once.")
   }
 
-  /// A cancelled native stream reaches its consumer before the session stops responding.
-  /// The unstructured task keeps the wait alive when the calling task is already cancelled.
-  private func waitForNativeSettlement(of session: LanguageModelSession) async -> Bool {
-    guard session.isResponding else { return true }
-    let timeout = nativeSettlementTimeout
-    let settled = await Task {
-      let deadline = ContinuousClock.now + timeout
-      while session.isResponding {
-        guard ContinuousClock.now < deadline else { return false }
-        try? await Task.sleep(for: .milliseconds(2))
-      }
-      return true
-    }.value
-    unsettledSession = settled ? nil : session
-    return settled
+  /// Whether the native session may still be working on the request that threw `error`.
+  ///
+  /// Some OS versions report `isResponding == false` as soon as a stream is cancelled, while the
+  /// model request is still running. A second request on that session then fails.
+  private func wasInterrupted(_ error: any Error, on session: LanguageModelSession) -> Bool {
+    if case .responseTimedOut = error as? FoundationModelsAgentError { return true }
+    return Task.isCancelled || error is CancellationError || session.isResponding
   }
 
-  func setNativeSettlementTimeout(_ timeout: Duration) {
-    nativeSettlementTimeout = timeout
+  private func replaceNativeSession(with transcript: Transcript) -> LanguageModelSession {
+    let session = makeSession(transcript)
+    session.transcriptErrorHandlingPolicy = configuration.transcriptErrorHandlingPolicy.nativeValue
+    nativeSession = session
+    return session
+  }
+
+  /// The transcript to continue from after a failed run. An interrupted session is left behind.
+  private func recoverFailedTranscript(
+    from runContext: PreparedRunContext,
+    error: any Error,
+    pluginContext: PreparedPluginContext,
+    runID: UUID
+  ) async -> Transcript {
+    let session = nativeSession ?? runContext.session
+    let interrupted = wasInterrupted(error, on: session)
+    var transcript = runContext.activeTranscript
+    if !interrupted || configuration.transcriptErrorHandlingPolicy == .preserve {
+      transcript = await sanitizeFailedTranscript(
+        session.transcript,
+        fallback: runContext.activeTranscript,
+        context: pluginContext,
+        runID: runID
+      )
+    }
+    if interrupted {
+      _ = replaceNativeSession(with: transcript)
+    } else {
+      installSession(transcript: transcript, ifNeededFor: pluginContext)
+    }
+    return transcript
   }
 
   private func preparePlugins(
@@ -2174,10 +2197,9 @@ public actor AgentSession {
   }
 
   private func acquireSessionLease() throws {
-    guard !hasActiveOperation, unsettledSession?.isResponding != true else {
+    guard !hasActiveOperation else {
       throw FoundationModelsAgentError.concurrentOperation
     }
-    unsettledSession = nil
     hasActiveOperation = true
   }
 

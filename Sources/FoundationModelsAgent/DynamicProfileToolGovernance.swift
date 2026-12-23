@@ -244,6 +244,7 @@
     }
 
     func authorize(_ call: Transcript.ToolCall) async throws {
+      try Task.checkCancellation()
       guard let manifest = configuration.registry.manifest(named: call.toolName) else {
         let error = DynamicProfileToolGovernanceError.unknownTool(toolName: call.toolName)
         await record(call: call, kind: .profileToolDenied, error: error)
