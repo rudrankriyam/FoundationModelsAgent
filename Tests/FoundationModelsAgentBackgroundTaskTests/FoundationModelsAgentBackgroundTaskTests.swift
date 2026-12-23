@@ -814,6 +814,81 @@ struct FoundationModelsAgentBackgroundTaskTests {
     #expect(try String(contentsOf: fileURL, encoding: .utf8) == newer)
   }
 
+  @Test("Recovery drops a task whose saved result belongs to another run")
+  func recoveryDropsMismatchedResult() async throws {
+    let store = InMemoryBackgroundAgentTaskStore()
+    let first = try BackgroundAgentTaskCoordinator(store: store) { task, _ in
+      try successfulOutcome(for: task)
+    }
+    let id = try await first.submit(
+      BackgroundAgentTaskRequest(
+        prompt: "finished",
+        ownerID: "owner",
+        parentLineage: testParentLineage,
+        recoveryPolicy: .readOnly
+      )
+    )
+    var record = try await first.waitForSettlement(of: id)
+    let result = try #require(record.attempts[0].taskResult)
+    record.attempts[0].taskResult = try AgentTaskResult(
+      lineage: testAttemptLineage(for: id), status: .succeeded, timing: result.timing)
+    let healthy = makeRecord(
+      prompt: "healthy", sequence: 1, state: .queued, recoveryPolicy: .readOnly)
+    let coordinator = try BackgroundAgentTaskCoordinator(
+      store: InMemoryBackgroundAgentTaskStore(snapshot: snapshot(records: [record, healthy]))
+    ) { task, _ in
+      try successfulOutcome(for: task)
+    }
+
+    let report = try await coordinator.startRecoveringReadableTasks()
+    #expect(report.recoveredTaskIDs == [healthy.id])
+    #expect(report.droppedRecordCount == 1)
+  }
+
+  @Test("The recovery report survives a scheduling failure")
+  func recoveryReportAfterSchedulingFailure() async throws {
+    let healthy = makeRecord(prompt: "healthy", state: .queued, recoveryPolicy: .readOnly)
+    let duplicate = makeRecord(sequence: 1, state: .queued, recoveryPolicy: .readOnly)
+    let coordinator = try BackgroundAgentTaskCoordinator(
+      store: FailingSaveBackgroundAgentTaskStore(
+        snapshot: snapshot(records: [healthy, duplicate, duplicate]), failingSaveNumbers: [2])
+    ) { task, _ in
+      try successfulOutcome(for: task)
+    }
+
+    await #expect(throws: (any Error).self) {
+      try await coordinator.startRecoveringReadableTasks()
+    }
+    let report = try await coordinator.startRecoveringReadableTasks()
+    #expect(report.recoveredTaskIDs == [healthy.id])
+    #expect(report.droppedRecordCount == 2)
+  }
+
+  @Test("A cancelled task can be removed while its execution unwinds")
+  func removesUnwindingTask() async throws {
+    let gate = ExecutionGate()
+    let coordinator = try BackgroundAgentTaskCoordinator(
+      store: InMemoryBackgroundAgentTaskStore()
+    ) { task, _ in
+      await gate.run(task)
+      return try successfulOutcome(for: task)
+    }
+    let id = try await coordinator.submit(
+      BackgroundAgentTaskRequest(
+        prompt: "unwinding",
+        ownerID: "owner",
+        parentLineage: testParentLineage,
+        recoveryPolicy: .readOnly
+      )
+    )
+    await gate.waitForStartedCount(1)
+    try await coordinator.cancel(id)
+
+    #expect(try await coordinator.removeSettledTasks() == [id])
+    await gate.releaseAll()
+    #expect(await coordinator.record(for: id) == nil)
+  }
+
   @Test("Settled tasks can be removed without touching unfinished work")
   func removesSettledTasks() async throws {
     let gate = ExecutionGate()
