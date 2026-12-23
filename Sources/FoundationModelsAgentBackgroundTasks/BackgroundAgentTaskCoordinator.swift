@@ -191,7 +191,8 @@ public actor BackgroundAgentTaskCoordinator {
       }
     }
     try validate(request: request)
-    guard records[request.id] == nil else {
+    // A removed task can still be unwinding, and would settle a new task with its ID.
+    guard records[request.id] == nil, running[request.id] == nil else {
       throw BackgroundAgentTaskCoordinatorError.duplicateTaskID(request.id)
     }
 
