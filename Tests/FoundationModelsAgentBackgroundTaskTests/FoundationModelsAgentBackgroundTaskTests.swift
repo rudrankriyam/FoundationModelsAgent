@@ -2146,6 +2146,7 @@ private actor ExecutionGate {
   private var activeByParent: [BackgroundAgentTaskID: Int] = [:]
   private var startWaiters: [(count: Int, continuation: CheckedContinuation<Void, Never>)] = []
   private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+  private var isOpen = false
   private(set) var maximumConcurrent = 0
   private(set) var maximumConcurrentForOneParent = 0
   var totalStarted: Int { startedCount }
@@ -2167,8 +2168,10 @@ private actor ExecutionGate {
       waiter.continuation.resume()
     }
 
-    await withCheckedContinuation { continuation in
-      releaseWaiters.append(continuation)
+    if !isOpen {
+      await withCheckedContinuation { continuation in
+        releaseWaiters.append(continuation)
+      }
     }
 
     activeCount -= 1
@@ -2186,7 +2189,9 @@ private actor ExecutionGate {
     }
   }
 
+  /// Stays open, because a cancelled task can arrive after the release.
   func releaseAll() {
+    isOpen = true
     let waiters = releaseWaiters
     releaseWaiters.removeAll()
     for waiter in waiters {
