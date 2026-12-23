@@ -583,6 +583,38 @@ struct FoundationModelsAgentBackgroundTaskTests {
     #expect(settled.terminalReason?.code == .budgetExceeded)
   }
 
+  @Test("The wall-clock timeout covers the time that earlier attempts left")
+  func remainingWallClock() async throws {
+    let now = Date(timeIntervalSince1970: 1_000)
+    var record = makeRecord(
+      state: .queued,
+      recoveryPolicy: .readOnly,
+      attemptCount: 1,
+      budget: BackgroundAgentTaskBudget(maximumWallClock: 60)
+    )
+    record.attempts[0].endedAt = record.attempts[0].startedAt.addingTimeInterval(20)
+    record.attempts[0].terminalCode = .executionFailed
+    let coordinator = try BackgroundAgentTaskCoordinator(
+      store: InMemoryBackgroundAgentTaskStore(snapshot: snapshot(records: [record])),
+      now: { now },
+      executionFactory: { task, _ in
+        try await Task.sleep(for: .seconds(1))
+        return try successfulOutcome(for: task)
+      })
+    let timeouts = Mutex<[Duration]>([])
+    let expireAtOnce: @Sendable (Duration) async throws -> Void = { duration in
+      timeouts.withLock { $0.append(duration) }
+    }
+    try await FoundationModelsAgentTimeoutClock.$sleep.withValue(expireAtOnce) {
+      try await coordinator.start()
+    }
+
+    let settled = try await coordinator.waitForSettlement(of: record.id)
+
+    #expect(timeouts.withLock { $0 } == [.seconds(40)])
+    #expect(settled.terminalReason?.code == .budgetExceeded)
+  }
+
   @Test("A replayable mutation must present its declared idempotency key")
   func mutationRecoveryDeclaration() async throws {
     let coordinator = try BackgroundAgentTaskCoordinator(
