@@ -12,7 +12,7 @@ FoundationModelsAgent adds the layer an app still needs around the native sessio
 - per-run tool budgets and cooperative tool/model timeouts;
 - retries for failures your app classifies as safe;
 - versioned, durable native-transcript checkpoints;
-- optional scoped long-term memory with SQLite FTS, approval, and deletion;
+- experimental, optional scoped long-term memory with SQLite FTS, approval, and deletion;
 - toolset validation when restoring a checkpoint;
 - ordered run events, observers, usage, and tamper-evident receipts;
 - execution-agnostic parent/child lineage and structured terminal task results;
@@ -352,15 +352,15 @@ let agent = try AgentSession(
   }
   .model(model)
   .summarizeHistory(entryThreshold: 50, model: summarizer)
-  .rollingWindow(entries: 10)
   .droppingCompletedToolCalls()
 }
 ```
 
 Those are Apple's native profile modifiers, not implementations supplied or
-replaced by FoundationModelsAgent. Because `rollingWindow(entries:)` is an
-entry suffix rather than a turn-aware window, compose and test it carefully
-when tool calls are present. See
+replaced by FoundationModelsAgent. Avoid `rollingWindow(entries:)` in a profile
+that relies on instructions or tools. It keeps the last entries of the whole
+transcript, and the first entry holds the instructions and tool definitions, so
+a chat longer than the window loses both. See
 [Context budgeting](Sources/FoundationModelsAgent/FoundationModelsAgent.docc/Context-Budgeting.md)
 for custom-model
 measurement, transform auditing, checkpoint semantics, and limitations.
@@ -609,7 +609,25 @@ summarization rejects opaque Claude tool evidence it cannot represent.
 Encrypt sensitive checkpoint files at the application boundary. FoundationModelsAgent's
 plain file store is intentionally not presented as encrypted storage.
 
-## Durable app-managed tasks
+### What a crash loses
+
+A checkpoint is written when a run ends, never during it. If the process stops
+in the middle of a run, the next launch restores the last finished run and
+loses:
+
+- the prompt and any partial response from the interrupted run;
+- every tool call and tool output from that run, even when the tool finished
+  and changed something outside the app.
+
+Sending the prompt again can therefore repeat a tool's side effects. Make such
+tools idempotent, or record the effect in your own storage before the tool
+returns.
+
+## Durable app-managed tasks (experimental)
+
+> **Experimental:** `FoundationModelsAgentBackgroundTasks` can change its API and
+> stored format in a minor release. Do not make it the only copy of work the user
+> cannot lose.
 
 `FoundationModelsAgentBackgroundTasks` persists task scheduling and recovery without
 replacing the native model loop. The caller supplies a `@Sendable` execution
@@ -727,7 +745,11 @@ and `resume()` when the app wants to reclaim expired leases.
 See [Durable Background Tasks](Sources/FoundationModelsAgentBackgroundTasks/FoundationModelsAgentBackgroundTasks.docc/DurableBackgroundTasks.md)
 for the state machine, crash rules, side-effect protocol, and scope boundaries.
 
-## Production long-term memory
+## Long-term memory (experimental)
+
+> **Experimental:** `FoundationModelsAgentMemory` can change its API and stored
+> format in a minor release. Do not make it the only copy of data the user cannot
+> lose.
 
 `FoundationModelsAgentMemory` is a separate, optional product. Checkpoints resume one native
 transcript; long-term memory retrieves durable evidence across transcripts.

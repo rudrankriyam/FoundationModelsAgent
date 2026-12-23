@@ -5,6 +5,8 @@ native Foundation Models loop.
 
 ## Overview
 
+> **Experimental:** This module can change its API and stored format in a minor release.
+
 The module provides an app-owned coordinator, a versioned store protocol, and
 an atomically replaced file store with exclusive local locking. Each task keeps
 its prompt, scheduler hierarchy, priority, budgets, lease, and terminal reason.
