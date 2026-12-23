@@ -303,6 +303,8 @@ struct FoundationModelsAgentGovernedTool: Tool {
 
   @concurrent
   func call(arguments: GeneratedContent) async throws -> Prompt {
+    // An interrupted session can still ask for a tool after the next run has begun.
+    try Task.checkCancellation()
     let runID = try await runtime.reserveCall()
     let invocationID = UUID()
     let request = FoundationModelsAgentToolRequest(
