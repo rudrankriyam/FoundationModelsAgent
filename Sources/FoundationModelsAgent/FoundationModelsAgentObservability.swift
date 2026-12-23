@@ -573,12 +573,14 @@ actor FoundationModelsAgentEventRecorder {
     message: String,
     attributes: [String: String] = [:]
   ) async {
+    // A tool that ignores cancellation can report after its run has finished.
+    guard let lineage = lineageByRun[runID] else { return }
     let event = FoundationModelsAgentEvent(
       runID: runID,
       kind: kind,
       message: redactionPolicy.redact(message),
       attributes: redactionPolicy.redact(attributes: attributes),
-      lineage: lineageByRun[runID]
+      lineage: lineage
     )
     eventsByRun[runID, default: []].append(event)
     await instrumentation?.record(event)

@@ -12,6 +12,7 @@ struct InterruptedRequestTests {
   )
   func stopThenSend(streaming: Bool, usesProfile: Bool) async throws {
     let model = LingeringModel()
+    defer { model.state.release() }
     let session = try makeSession(model, usesProfile: usesProfile)
     let run = Task { try await send("Stop me", to: session, streaming: streaming) }
     await model.state.waitForFirstRequest()
@@ -30,6 +31,7 @@ struct InterruptedRequestTests {
   )
   func retryAfterTimeout(streaming: Bool, usesProfile: Bool) async throws {
     let model = LingeringModel()
+    defer { model.state.release() }
     let session = try makeSession(
       model, usesProfile: usesProfile, configuration: .init(responseTimeout: .seconds(1)))
     await #expect(throws: (any Error).self) {
@@ -40,6 +42,7 @@ struct InterruptedRequestTests {
 
     guard !usesProfile else { return }
     let retryModel = LingeringModel()
+    defer { retryModel.state.release() }
     let retrying = try makeSession(
       retryModel,
       usesProfile: false,
@@ -52,28 +55,47 @@ struct InterruptedRequestTests {
     #expect(retryModel.state.promptTexts == [["Retry"], ["Retry"]])
   }
 
-  @Test("Stopping during a tool call leaves the next request clean", arguments: [false, true])
-  func stopDuringToolCall(streaming: Bool) async throws {
+  @Test(
+    "Stopping does not wait for a tool that ignores cancellation, and its late result is dropped",
+    arguments: [false, true], [false, true]
+  )
+  func stopDuringToolCall(streaming: Bool, usesProfile: Bool) async throws {
     let model = LingeringModel(callsTool: true)
-    let session = try AgentSession(
-      model: model,
-      tools: [LingeringTool(state: model.state)],
-      instructions: Instructions("Help.")
+    defer { model.state.release() }
+    let observed = Mutex<[FoundationModelsAgentEvent]>([])
+    let session = try makeSession(
+      model,
+      usesProfile: usesProfile,
+      observer: ClosureFoundationModelsAgentObserver { event in
+        observed.withLock { $0.append(event) }
+      }
     )
     let run = Task { try await send("Stop me", to: session, streaming: streaming) }
     await model.state.waitForFirstTool()
 
     run.cancel()
     await #expect(throws: (any Error).self) { try await run.value }
-
     #expect(try await send("Next", to: session, streaming: streaming) == "next")
-    #expect(model.state.promptTexts.last == ["Next"])
-    #expect(Array(try await session.transcript()).count == 3)
+    #expect(!model.state.hasFinishedLingering)
+    await session.flushObservers()
+    let eventCount = observed.withLock { $0.count }
+
+    model.state.release()
+    while !model.state.hasFinishedLingering { await Task.yield() }
+    #expect(try await send("Last", to: session, streaming: streaming) == "next")
+    await session.flushObservers()
+
+    #expect(model.state.promptTexts.last == ["Next", "Last"])
+    #expect(prompts(in: try await session.transcript()) == ["Next", "Last"])
+    let later = observed.withLock { Array($0.dropFirst(eventCount)) }
+    #expect(later.allSatisfy { $0.attributes["tool"] == nil })
+    #expect(Set(later.map(\.runID)).count == 1)
   }
 
   @Test("The preserve policy keeps the stopped prompt once")
   func preservePolicy() async throws {
     let model = LingeringModel()
+    defer { model.state.release() }
     let session = try makeSession(
       model, usesProfile: false, configuration: .init(transcriptErrorHandlingPolicy: .preserve))
     let run = Task { try await send("Stop me", to: session, streaming: true) }
@@ -89,16 +111,29 @@ struct InterruptedRequestTests {
   private func makeSession(
     _ model: LingeringModel,
     usesProfile: Bool,
-    configuration: FoundationModelsAgentConfiguration = .default
+    configuration: FoundationModelsAgentConfiguration = .default,
+    observer: ClosureFoundationModelsAgentObserver? = nil
   ) throws -> AgentSession {
+    let observers = observer.map { [$0] } ?? []
     guard usesProfile else {
       return try AgentSession(
-        model: model, instructions: Instructions("Help."), configuration: configuration)
+        model: model,
+        tools: [LingeringTool(state: model.state)],
+        instructions: Instructions("Help."),
+        configuration: configuration,
+        observers: observers
+      )
     }
     return try AgentSession(
-      checkpointCompatibilityID: "interrupted-v1", configuration: configuration
+      checkpointCompatibilityID: "interrupted-v1",
+      configuration: configuration,
+      observers: observers
     ) {
-      LanguageModelSession.Profile { Instructions("Help.") }.model(model)
+      LanguageModelSession.Profile {
+        Instructions("Help.")
+        LingeringTool(state: model.state)
+      }
+      .model(model)
     }
   }
 
@@ -121,7 +156,7 @@ private func prompts(in transcript: Transcript) -> [String] {
   }
 }
 
-/// Ignores cancellation of its first request, which stays open for another 300 ms.
+/// Its first request ignores cancellation and stays open until the test releases it.
 private struct LingeringModel: LanguageModel {
   var callsTool = false
   let state = LingeringModelState()
@@ -149,11 +184,17 @@ private final class LingeringModelState: Sendable {
   func beginTool() { tool.continuation.yield() }
   func waitForFirstRequest() async { for await _ in request.stream { return } }
   func waitForFirstTool() async { for await _ in tool.stream { return } }
-}
 
-private func waitForCancellationAndLinger() async {
-  try? await Task.sleep(for: .seconds(60))
-  await Task { try? await Task.sleep(for: .milliseconds(300)) }.value
+  private let released = AsyncStream<Void>.makeStream()
+  private let finished = Mutex(false)
+  var hasFinishedLingering: Bool { finished.withLock { $0 } }
+  func release() { released.continuation.finish() }
+
+  func linger() async {
+    let stream = released.stream
+    await Task { for await _ in stream {} }.value
+    finished.withLock { $0 = true }
+  }
 }
 
 private struct LingeringTool: Tool {
@@ -169,7 +210,7 @@ private struct LingeringTool: Tool {
   @concurrent
   func call(arguments: Arguments) async throws -> String {
     state.beginTool()
-    await waitForCancellationAndLinger()
+    await state.linger()
     return "late"
   }
 }
@@ -209,7 +250,7 @@ private struct LingeringExecutor: LanguageModelExecutor {
       )
       return
     }
-    await waitForCancellationAndLinger()
+    await state.linger()
     throw CancellationError()
   }
 }
