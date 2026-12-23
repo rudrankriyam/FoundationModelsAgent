@@ -88,7 +88,7 @@ struct InstrumentationPublicAPITests {
     let timeoutCapture = PublicInstrumentationCapture()
     let timeout = try AgentSession(
       model: RecordedLanguageModel(steps: [
-        .delayedResponse(text: "late", delay: .seconds(1))
+        .delayedResponse(text: "late", delay: .seconds(60))
       ]),
       configuration: .init(responseTimeout: .milliseconds(5)),
       instrumentation: .init(sink: timeoutCapture)
@@ -108,7 +108,7 @@ struct InstrumentationPublicAPITests {
     let cancellationCapture = PublicInstrumentationCapture()
     let cancellation = try AgentSession(
       model: RecordedLanguageModel(steps: [
-        .delayedResponse(text: "late", delay: .seconds(1))
+        .delayedResponse(text: "late", delay: .seconds(60))
       ]),
       instrumentation: .init(sink: cancellationCapture)
     )

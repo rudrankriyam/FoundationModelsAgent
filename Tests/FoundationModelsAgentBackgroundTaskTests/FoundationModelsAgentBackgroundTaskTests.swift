@@ -211,15 +211,8 @@ struct FoundationModelsAgentBackgroundTaskTests {
 
     try await coordinator.cancel(first)
     await gate.releaseAll()
-    for _ in 0..<1_000 {
-      if await coordinator.record(for: second)?.state.isTerminal == true {
-        break
-      }
-      await Task.yield()
-    }
-
-    #expect(await coordinator.record(for: first)?.state == .cancelled)
-    #expect(await coordinator.record(for: second)?.state == .completed)
+    #expect(try await coordinator.waitForSettlement(of: first).state == .cancelled)
+    #expect(try await coordinator.waitForSettlement(of: second).state == .completed)
   }
 
   @Test("Bounds global concurrency, per-parent concurrency, fan-out, and depth")
@@ -559,21 +552,30 @@ struct FoundationModelsAgentBackgroundTaskTests {
 
   @Test("Wall-clock budget cancels cooperative execution")
   func wallClockBudget() async throws {
+    let (started, start) = AsyncStream<Void>.makeStream()
+    let now = Date(timeIntervalSince1970: 40_000)
     let coordinator = try BackgroundAgentTaskCoordinator(
-      store: InMemoryBackgroundAgentTaskStore()
-    ) { task, _ in
-      try await Task.sleep(for: .seconds(1))
-      return try successfulOutcome(for: task)
+      store: InMemoryBackgroundAgentTaskStore(),
+      now: { now },
+      executionFactory: { task, _ in
+        start.yield()
+        try await Task.sleep(for: .seconds(60))
+        return try successfulOutcome(for: task)
+      })
+    let untilStarted: @Sendable (Duration) async throws -> Void = { _ in
+      for await _ in started { return }
     }
-    let id = try await coordinator.submit(
-      BackgroundAgentTaskRequest(
-        prompt: "slow",
-        ownerID: "owner",
-        parentLineage: testParentLineage,
-        recoveryPolicy: .readOnly,
-        budget: BackgroundAgentTaskBudget(maximumWallClock: 0.02)
+    let id = try await FoundationModelsAgentTimeoutClock.$sleep.withValue(untilStarted) {
+      try await coordinator.submit(
+        BackgroundAgentTaskRequest(
+          prompt: "slow",
+          ownerID: "owner",
+          parentLineage: testParentLineage,
+          recoveryPolicy: .readOnly,
+          budget: BackgroundAgentTaskBudget(maximumWallClock: 1)
+        )
       )
-    )
+    }
 
     let settled = try await coordinator.waitForSettlement(of: id)
 
@@ -1024,22 +1026,31 @@ struct FoundationModelsAgentBackgroundTaskTests {
 
   @Test("Timeout after a non-idempotent boundary is ambiguous")
   func timeoutAfterMutationIsAmbiguous() async throws {
+    let (started, start) = AsyncStream<Void>.makeStream()
+    let now = Date(timeIntervalSince1970: 41_000)
     let coordinator = try BackgroundAgentTaskCoordinator(
-      store: InMemoryBackgroundAgentTaskStore()
-    ) { task, context in
-      try await context.markExecutingMutation(named: "send_payment")
-      try await Task.sleep(for: .seconds(1))
-      return try successfulOutcome(for: task)
+      store: InMemoryBackgroundAgentTaskStore(),
+      now: { now },
+      executionFactory: { task, context in
+        try await context.markExecutingMutation(named: "send_payment")
+        start.yield()
+        try await Task.sleep(for: .seconds(60))
+        return try successfulOutcome(for: task)
+      })
+    let untilStarted: @Sendable (Duration) async throws -> Void = { _ in
+      for await _ in started { return }
     }
-    let id = try await coordinator.submit(
-      BackgroundAgentTaskRequest(
-        prompt: "timeout after payment",
-        ownerID: "owner",
-        parentLineage: testParentLineage,
-        recoveryPolicy: .nonReplayableMutation,
-        budget: BackgroundAgentTaskBudget(maximumWallClock: 0.02)
+    let id = try await FoundationModelsAgentTimeoutClock.$sleep.withValue(untilStarted) {
+      try await coordinator.submit(
+        BackgroundAgentTaskRequest(
+          prompt: "timeout after payment",
+          ownerID: "owner",
+          parentLineage: testParentLineage,
+          recoveryPolicy: .nonReplayableMutation,
+          budget: BackgroundAgentTaskBudget(maximumWallClock: 1)
+        )
       )
-    )
+    }
 
     let settled = try await coordinator.waitForSettlement(of: id)
 
