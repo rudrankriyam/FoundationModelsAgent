@@ -648,7 +648,7 @@ public actor BackgroundAgentTaskCoordinator {
         .finished(try await factory(record, context))
       }
       group.addTask {
-        try await Task.sleep(for: .seconds(remaining))
+        try await FoundationModelsAgentTimeoutClock.sleep(.seconds(remaining))
         return .wallClockExpired
       }
       defer { group.cancelAll() }
