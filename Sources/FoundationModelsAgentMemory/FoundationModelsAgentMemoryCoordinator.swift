@@ -606,12 +606,32 @@ actor FoundationModelsAgentMemoryRuntime {
         $0.status == .active && $0.isValid(at: now) && disclosurePolicy.allows($0.sensitivity)
       }
     }
-    func collect(
-      _ search: (Int) async throws -> [FoundationModelsAgentMemorySearchCandidate]?
-    ) async throws {
+    // The store's lexical search first, then the optional index.
+    let sources: [(any FoundationModelsAgentMemoryIndex)?] = index.map { [nil, $0] } ?? [nil]
+    for source in sources {
       var limit = overfetch
       var previousCount = 0
-      while let candidates = try await search(limit) {
+      while true {
+        let candidates: [FoundationModelsAgentMemorySearchCandidate]
+        if let source {
+          do {
+            candidates = try await source.search(query: query, in: scope, limit: limit)
+          } catch {
+            await emit(
+              .init(
+                kind: .indexingFailed,
+                scope: scope,
+                attributes: [
+                  "operation": "search",
+                  "error_type": String(reflecting: Swift.type(of: error)),
+                ]
+              )
+            )
+            break
+          }
+        } else {
+          candidates = try await store.lexicalSearch(query: query, in: scope, limit: limit)
+        }
         let ids = Set(candidates.map(\.id))
         let unread = Array(ids.subtracting(candidateIDs))
         disclosableIDs.formUnion(try await disclosableRecords(ids: unread).map(\.id))
@@ -622,31 +642,10 @@ actor FoundationModelsAgentMemoryRuntime {
         guard ids.intersection(disclosableIDs).count < maximum, candidates.count >= limit,
           candidates.count > previousCount, !overflow
         else {
-          return
+          break
         }
         previousCount = candidates.count
         limit = nextLimit
-      }
-    }
-
-    try await collect { try await store.lexicalSearch(query: query, in: scope, limit: $0) }
-    if let index {
-      try await collect { limit in
-        do {
-          return try await index.search(query: query, in: scope, limit: limit)
-        } catch {
-          await emit(
-            .init(
-              kind: .indexingFailed,
-              scope: scope,
-              attributes: [
-                "operation": "search",
-                "error_type": String(reflecting: Swift.type(of: error)),
-              ]
-            )
-          )
-          return nil
-        }
       }
     }
 
