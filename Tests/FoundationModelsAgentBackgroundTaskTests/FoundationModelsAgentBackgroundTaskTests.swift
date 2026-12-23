@@ -556,12 +556,12 @@ struct FoundationModelsAgentBackgroundTaskTests {
     let now = Date(timeIntervalSince1970: 40_000)
     let coordinator = try BackgroundAgentTaskCoordinator(
       store: InMemoryBackgroundAgentTaskStore(),
-      now: { now }
-    ) { task, _ in
-      start.yield()
-      try await Task.sleep(for: .seconds(60))
-      return try successfulOutcome(for: task)
-    }
+      now: { now },
+      executionFactory: { task, _ in
+        start.yield()
+        try await Task.sleep(for: .seconds(60))
+        return try successfulOutcome(for: task)
+      })
     let untilStarted: @Sendable (Duration) async throws -> Void = { _ in
       for await _ in started { return }
     }
@@ -1030,13 +1030,13 @@ struct FoundationModelsAgentBackgroundTaskTests {
     let now = Date(timeIntervalSince1970: 41_000)
     let coordinator = try BackgroundAgentTaskCoordinator(
       store: InMemoryBackgroundAgentTaskStore(),
-      now: { now }
-    ) { task, context in
-      try await context.markExecutingMutation(named: "send_payment")
-      start.yield()
-      try await Task.sleep(for: .seconds(60))
-      return try successfulOutcome(for: task)
-    }
+      now: { now },
+      executionFactory: { task, context in
+        try await context.markExecutingMutation(named: "send_payment")
+        start.yield()
+        try await Task.sleep(for: .seconds(60))
+        return try successfulOutcome(for: task)
+      })
     let untilStarted: @Sendable (Duration) async throws -> Void = { _ in
       for await _ in started { return }
     }
