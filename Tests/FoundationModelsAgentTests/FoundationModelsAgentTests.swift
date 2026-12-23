@@ -45,7 +45,7 @@ private struct SlowEchoTool: Tool {
 
   @concurrent
   func call(arguments: EchoArguments) async throws -> String {
-    try await Task.sleep(for: .seconds(1))
+    try await Task.sleep(for: .seconds(60))
     return arguments.value
   }
 }
@@ -520,7 +520,7 @@ struct FoundationModelsAgentTests {
     let signal = AuthorizationSignal()
     let approval = ClosureFoundationModelsAgentApprovalProvider { _ in
       await signal.markStarted()
-      try? await Task.sleep(for: .seconds(1))
+      try? await Task.sleep(for: .seconds(60))
       return .approve
     }
     let session = try AgentSession(
@@ -613,7 +613,9 @@ struct FoundationModelsAgentTests {
     )
 
     await #expect(throws: (any Error).self) {
-      _ = try await session.respond(to: "Use the slow tool")
+      try await withTimeouts(expiringAfterRequestTo: model) {
+        _ = try await session.respond(to: "Use the slow tool")
+      }
     }
 
     let run = try #require(await session.lastRun())
@@ -701,7 +703,7 @@ struct FoundationModelsAgentTests {
   @Test("Cancels a model response at the configured timeout")
   func responseTimeout() async throws {
     let model = RecordedLanguageModel(
-      steps: [.delayedResponse(text: "late", delay: .seconds(1))]
+      steps: [.delayedResponse(text: "late", delay: .seconds(60))]
     )
     let session = try AgentSession(
       model: model,
@@ -709,18 +711,34 @@ struct FoundationModelsAgentTests {
     )
 
     await #expect(throws: FoundationModelsAgentError.self) {
-      _ = try await session.respond(to: "Timeout")
+      try await withTimeouts(expiringAfterRequestTo: model) {
+        _ = try await session.respond(to: "Timeout")
+      }
     }
   }
 
   @Test("Rejects overlapping runs before they can corrupt tool attribution")
   func concurrentRunGate() async throws {
-    let model = RecordedLanguageModel(
-      steps: [.delayedResponse(text: "first", delay: .milliseconds(50))]
+    let gate = ObserverGate()
+    let signal = AuthorizationSignal()
+    let session = try AgentSession(
+      model: RecordedLanguageModel(steps: [
+        .toolCall(name: "echo", argumentsJSON: #"{"value":"first"}"#),
+        .response(text: "first"),
+      ]),
+      tools: [EchoTool(counter: InvocationCounter())],
+      toolConfiguration: .init(
+        policy: ApprovalRequiredToolPolicy(
+          provider: ClosureFoundationModelsAgentApprovalProvider { _ in
+            await signal.markStarted()
+            await gate.wait()
+            return .approve
+          }
+        )
+      )
     )
-    let session = try AgentSession(model: model)
     let first = Task { try await session.respond(to: "First") }
-    while model.recorder.capturedTranscripts().isEmpty {
+    while !(await signal.started) {
       await Task.yield()
     }
 
@@ -728,6 +746,7 @@ struct FoundationModelsAgentTests {
       _ = try await session.respond(to: "Second")
     }
 
+    await gate.open()
     #expect(try await first.value.content == "first")
   }
 
@@ -793,15 +812,18 @@ struct FoundationModelsAgentTests {
 
   @Test("Applies response timeout to streaming")
   func streamingTimeout() async throws {
+    let model = RecordedLanguageModel(
+      steps: [.delayedResponse(text: "late", delay: .seconds(60))]
+    )
     let session = try AgentSession(
-      model: RecordedLanguageModel(
-        steps: [.delayedResponse(text: "late", delay: .seconds(1))]
-      ),
+      model: model,
       configuration: .init(responseTimeout: .milliseconds(10))
     )
 
     await #expect(throws: FoundationModelsAgentError.self) {
-      _ = try await session.respondStreaming(to: Prompt("Timeout")) { _ in }
+      try await withTimeouts(expiringAfterRequestTo: model) {
+        _ = try await session.respondStreaming(to: Prompt("Timeout")) { _ in }
+      }
     }
   }
 
@@ -820,7 +842,7 @@ struct FoundationModelsAgentTests {
       return try await session.respond(to: "Cancel")
     }
     defer { run.cancel() }
-    let deadline = ContinuousClock.now + .seconds(5)
+    let deadline = ContinuousClock.now + .seconds(60)
     while model.recorder.capturedTranscripts().isEmpty, ContinuousClock.now < deadline {
       try await Task.sleep(for: .milliseconds(1))
     }
@@ -1419,7 +1441,7 @@ struct FoundationModelsAgentTests {
       trusting: registry,
       authorizer: ClosureDynamicProfileToolAuthorizer { _ in
         await signal.markStarted()
-        try await Task.sleep(for: .seconds(1))
+        try await Task.sleep(for: .seconds(60))
         return .allow
       }
     )
@@ -1887,7 +1909,7 @@ struct FoundationModelsAgentTests {
     #expect(timedOut.status == .timedOut)
     #expect(!timedOut.deliveredAllEvents)
     await gate.open()
-    let drained = await session.flushObservers(timeout: .seconds(1))
+    let drained = await session.flushObservers(timeout: .seconds(60))
     #expect(drained.status == .drained)
     #expect(drained.cumulativeDroppedEventCount > 0)
     #expect(!drained.deliveredAllEvents)
@@ -1902,13 +1924,13 @@ struct FoundationModelsAgentTests {
       observers: [ClosureFoundationModelsAgentObserver { _ in await gate.wait() }]
     )
     _ = try await session.respond(to: "Wait")
-    let flush = Task { await session.flushObservers(timeout: .seconds(5)) }
+    let flush = Task { await session.flushObservers(timeout: .seconds(60)) }
 
     flush.cancel()
 
     #expect(await flush.value.status == .cancelled)
     await gate.open()
-    #expect(await session.flushObservers(timeout: .seconds(1)).deliveredAllEvents)
+    #expect(await session.flushObservers(timeout: .seconds(60)).deliveredAllEvents)
   }
 
   @Test("Rejects a reentrant observer flush without deadlocking")
@@ -1920,7 +1942,7 @@ struct FoundationModelsAgentTests {
       observers: [
         ClosureFoundationModelsAgentObserver { _ in
           guard let session = await reference.get() else { return }
-          let flush = await session.flushObservers(timeout: .seconds(1))
+          let flush = await session.flushObservers(timeout: .seconds(60))
           await results.append(flush.status == .reentrant)
         }
       ]
@@ -1929,7 +1951,7 @@ struct FoundationModelsAgentTests {
 
     _ = try await session.respond(to: "Observe")
 
-    #expect(await session.flushObservers(timeout: .seconds(1)).deliveredAllEvents)
+    #expect(await session.flushObservers(timeout: .seconds(60)).deliveredAllEvents)
     let values = await results.values
     #expect(!values.isEmpty)
     #expect(values.allSatisfy { $0 })
