@@ -268,6 +268,11 @@ actor FoundationModelsAgentToolRuntime {
     currentRunID == runID && beganToolInvocation
   }
 
+  /// For the output of a tool that ran. Its attempt can have ended in the meantime.
+  func outputRunID() -> UUID? {
+    AgentSessionExecutionContext.isRun(currentRunID) ? currentRunID : nil
+  }
+
   func activeRunID() -> UUID? {
     AgentSessionExecutionContext.belongs(to: currentRunID) ? currentRunID : nil
   }
