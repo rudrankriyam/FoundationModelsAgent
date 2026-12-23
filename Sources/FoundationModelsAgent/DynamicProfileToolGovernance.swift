@@ -211,6 +211,9 @@
     public func body(content: Content) -> some LanguageModelSession.DynamicProfile {
       content.onToolCall { call in
         try await runtime.authorize(call)
+        if AgentSessionExecutionContext.current?.attempt.isCurrent == false {
+          throw CancellationError()
+        }
       }
     }
   }
