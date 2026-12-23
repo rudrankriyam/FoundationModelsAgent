@@ -25,6 +25,44 @@ public struct BackgroundAgentTaskStoreSnapshot: Codable, Equatable, Sendable {
 public protocol BackgroundAgentTaskStore: Sendable {
   func loadSnapshot() async throws -> BackgroundAgentTaskStoreSnapshot?
   func saveSnapshot(_ snapshot: BackgroundAgentTaskStoreSnapshot) async throws
+  /// Returns every record that still decodes, without changing the stored data.
+  /// A store that can lose data should keep a copy of the damaged original.
+  func salvageSnapshot() async throws -> BackgroundAgentTaskStoreSalvage
+}
+
+extension BackgroundAgentTaskStore {
+  public func salvageSnapshot() async throws -> BackgroundAgentTaskStoreSalvage {
+    BackgroundAgentTaskStoreSalvage(records: try await loadSnapshot()?.records ?? [])
+  }
+}
+
+public struct BackgroundAgentTaskStoreSalvage: Sendable {
+  public let records: [BackgroundAgentTaskRecord]
+  public let unreadableRecordCount: Int
+  public let backupURL: URL?
+
+  public init(
+    records: [BackgroundAgentTaskRecord],
+    unreadableRecordCount: Int = 0,
+    backupURL: URL? = nil
+  ) {
+    self.records = records
+    self.unreadableRecordCount = unreadableRecordCount
+    self.backupURL = backupURL
+  }
+}
+
+/// What ``BackgroundAgentTaskCoordinator/startRecoveringReadableTasks()`` kept and dropped.
+public struct BackgroundAgentTaskRecoveryReport: Equatable, Sendable {
+  /// Empty when the store was healthy.
+  public internal(set) var recoveredTaskIDs: [BackgroundAgentTaskID] = []
+  /// Known damaged records. Zero with a backup and no recovered tasks means that no record
+  /// could be told apart in the file.
+  public internal(set) var droppedRecordCount = 0
+  /// The untouched copy of the damaged file, when the store made one.
+  public internal(set) var backupURL: URL?
+
+  var wasDamaged = false
 }
 
 public enum BackgroundAgentTaskStoreError: Error, LocalizedError, Equatable, Sendable {
@@ -145,5 +183,37 @@ public actor FileBackgroundAgentTaskStore: BackgroundAgentTaskStore {
     try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
     let data = try encoder.encode(snapshot)
     try data.write(to: fileURL, options: .atomic)
+  }
+
+  /// Copies the damaged file next to the original, then decodes it one record at a time.
+  public func salvageSnapshot() throws -> BackgroundAgentTaskStoreSalvage {
+    let data = try Data(contentsOf: fileURL)
+    let salvaged = try? decoder.decode(SalvagedSnapshot.self, from: data)
+    if let version = salvaged?.formatVersion,
+      version > BackgroundAgentTaskStoreSnapshot.currentFormatVersion
+    {
+      throw BackgroundAgentTaskStoreError.unsupportedFormatVersion(version)
+    }
+    let backupURL = fileURL.appendingPathExtension("damaged-\(UUID().uuidString.lowercased())")
+    try data.write(to: backupURL, options: .withoutOverwriting)
+    let records = salvaged?.records ?? []
+    return BackgroundAgentTaskStoreSalvage(
+      records: records.compactMap(\.value),
+      unreadableRecordCount: records.count { $0.value == nil },
+      backupURL: backupURL
+    )
+  }
+
+  private struct SalvagedSnapshot: Decodable {
+    let formatVersion: Int?
+    let records: [SalvagedRecord]
+  }
+
+  private struct SalvagedRecord: Decodable {
+    let value: BackgroundAgentTaskRecord?
+
+    init(from decoder: any Decoder) throws {
+      value = try? BackgroundAgentTaskRecord(from: decoder)
+    }
   }
 }
