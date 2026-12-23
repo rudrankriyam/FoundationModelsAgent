@@ -369,8 +369,8 @@ struct FoundationModelsAgentGovernedTool: Tool {
       attributes: attributes
     )
 
+    let output: Prompt
     do {
-      let output: Prompt
       if let timeout = configuration.executionTimeout {
         do {
           output = try await withFoundationModelsAgentTimeout(timeout) {
@@ -391,7 +391,6 @@ struct FoundationModelsAgentGovernedTool: Tool {
         message: "Native tool execution completed.",
         attributes: attributes.merging(["duration": String(describing: duration)]) { _, new in new }
       )
-      return output
     } catch {
       let duration = started.duration(to: clock.now)
       await recorder.record(
@@ -405,6 +404,9 @@ struct FoundationModelsAgentGovernedTool: Tool {
       )
       throw error
     }
+    // Without an output, an interrupted session does not ask the model to continue.
+    guard !Task.isCancelled, await runtime.activeRunID() == runID else { throw CancellationError() }
+    return output
   }
 }
 
