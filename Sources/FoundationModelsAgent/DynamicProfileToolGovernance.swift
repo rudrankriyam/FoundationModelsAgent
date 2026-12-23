@@ -303,6 +303,9 @@
       do {
         decision = try await configuration.authorizer.decision(for: request)
         try Task.checkCancellation()
+        guard AgentSessionExecutionContext.belongs(to: activeRunID) else {
+          throw CancellationError()
+        }
       } catch is CancellationError {
         await record(
           call: call,

@@ -328,6 +328,7 @@ struct FoundationModelsAgentGovernedTool: Tool {
     do {
       try await configuration.policy.authorize(request)
       try Task.checkCancellation()
+      guard await runtime.activeRunID() == runID else { throw CancellationError() }
       await recorder.record(
         runID: runID,
         kind: .toolAuthorizationSucceeded,
