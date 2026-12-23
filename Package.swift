@@ -43,19 +43,31 @@ let package = Package(
   dependencies: [
     .package(
       url: "https://github.com/apple/foundation-models-utilities.git",
-      exact: "1.1.0"
+      from: "1.1.0"
     ),
     .package(
       url: "https://github.com/anthropics/ClaudeForFoundationModels.git",
-      exact: "0.2.3"
+      .upToNextMinor(from: "0.2.4")
     ),
     .package(
       url: "https://github.com/firebase/firebase-ios-sdk.git",
-      exact: "13.2.0"
+      from: "13.2.0"
     ),
   ],
   targets: [
-    .target(name: "FoundationModelsAgent"),
+    .target(
+      name: "FoundationModelsAgent",
+      dependencies: [
+        .product(
+          name: "FoundationModelsUtilities",
+          package: "foundation-models-utilities",
+          condition: .when(traits: ["AppleUtilities"])
+        )
+      ],
+      swiftSettings: [
+        .define("FOUNDATIONMODELSAGENT_APPLE_UTILITIES", .when(traits: ["AppleUtilities"]))
+      ]
+    ),
     .target(
       name: "FoundationModelsAgentMemory",
       dependencies: ["FoundationModelsAgent"],
