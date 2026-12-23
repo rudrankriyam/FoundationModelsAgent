@@ -1,6 +1,10 @@
 import Foundation
 import FoundationModels
 
+#if FOUNDATIONMODELSAGENT_APPLE_UTILITIES
+  import FoundationModelsUtilities
+#endif
+
 /// Codable request metadata that AgentSession converts to native generated content.
 public typealias FoundationModelsAgentRequestMetadata = [String: any Sendable & Codable & Equatable]
 
@@ -151,6 +155,12 @@ public struct FoundationModelsAgentRetryPolicy: Sendable {
         }
         return false
       }
+      #if FOUNDATIONMODELSAGENT_APPLE_UTILITIES
+        if case .httpError(let statusCode, _) = error as? ChatCompletionsLanguageModel.RequestError
+        {
+          return statusCode == 429 || (500...599).contains(statusCode)
+        }
+      #endif
       guard let modelError = error as? LanguageModelError else {
         return false
       }
