@@ -1233,6 +1233,7 @@ public actor BackgroundAgentTaskCoordinator {
   }
 
   /// Keeps consistent records, detaches children from lost parents, and renumbers the queue.
+  /// Copies of one task can disagree about whether it already ran, so none of them is kept.
   private static func readableRecords(
     in candidates: [BackgroundAgentTaskRecord]
   ) -> (
@@ -1240,12 +1241,13 @@ public actor BackgroundAgentTaskCoordinator {
     nextSequence: UInt64,
     droppedCount: Int
   ) {
-    let ordered = candidates.sorted {
+    let copies = Dictionary(grouping: candidates, by: \.id)
+    let ordered = candidates.filter { copies[$0.id]?.count == 1 }.sorted {
       ($0.depth, $0.sequence, $0.submittedAt) < ($1.depth, $1.sequence, $1.submittedAt)
     }
     var kept: [BackgroundAgentTaskRecord] = []
     var records: [BackgroundAgentTaskID: BackgroundAgentTaskRecord] = [:]
-    for candidate in ordered where records[candidate.id] == nil {
+    for candidate in ordered {
       guard candidate.recordVersion == BackgroundAgentTaskRecord.currentRecordVersion,
         (try? validate(candidate)) != nil
       else {

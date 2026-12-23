@@ -759,14 +759,50 @@ struct FoundationModelsAgentBackgroundTaskTests {
     }
   }
 
-  @Test("Recovery does not replace a queue written by a newer version")
-  func recoveryRejectsNewerFormat() async throws {
+  @Test("Recovery never runs a task that is stored more than once")
+  func recoveryDropsDuplicatedTasks() async throws {
+    let queued = makeRecord(state: .queued, recoveryPolicy: .readOnly)
+    var completed = queued
+    completed.state = .completed
+    let generating = makeRecord(
+      sequence: 1,
+      state: .generating,
+      recoveryPolicy: .nonReplayableMutation,
+      attemptCount: 1,
+      lease: lease(expiresAt: Date(timeIntervalSince1970: 930))
+    )
+    var ambiguous = generating
+    ambiguous.state = .ambiguousAfterCrash
+    let calls = ExecutionCapture()
+    let coordinator = try BackgroundAgentTaskCoordinator(
+      store: InMemoryBackgroundAgentTaskStore(
+        snapshot: snapshot(records: [queued, completed, generating, ambiguous]))
+    ) { task, _ in
+      await calls.append(task.prompt)
+      return try successfulOutcome(for: task)
+    }
+
+    let report = try await coordinator.startRecoveringReadableTasks()
+    #expect(report.recoveredTaskIDs.isEmpty)
+    #expect(report.droppedRecordCount == 4)
+    #expect(await coordinator.record(for: queued.id) == nil)
+    #expect(await coordinator.record(for: generating.id) == nil)
+    #expect(await calls.values.isEmpty)
+  }
+
+  @Test(
+    "Recovery does not replace a queue written by a newer version",
+    arguments: [
+      #"{"formatVersion":99,"records":[{"future":true}]}"#,
+      #"{"formatVersion":99,"tasks":{}}"#,
+    ]
+  )
+  func recoveryRejectsNewerFormat(newer: String) async throws {
     let directory = FileManager.default.temporaryDirectory
       .appending(path: UUID().uuidString, directoryHint: .isDirectory)
     defer { try? FileManager.default.removeItem(at: directory) }
     let fileURL = directory.appending(path: "background-tasks.json")
     let store = try FileBackgroundAgentTaskStore(fileURL: fileURL)
-    let newer = #"{"formatVersion":99,"records":[{"future":true}]}"#
     try Data(newer.utf8).write(to: fileURL, options: .atomic)
     let coordinator = try BackgroundAgentTaskCoordinator(store: store) { task, _ in
       try successfulOutcome(for: task)

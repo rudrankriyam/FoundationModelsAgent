@@ -188,31 +188,40 @@ public actor FileBackgroundAgentTaskStore: BackgroundAgentTaskStore {
   /// Copies the damaged file next to the original, then decodes it one record at a time.
   public func salvageSnapshot() throws -> BackgroundAgentTaskStoreSalvage {
     let data = try Data(contentsOf: fileURL)
-    let salvaged = try? decoder.decode(SalvagedSnapshot.self, from: data)
-    if let version = salvaged?.formatVersion,
+    if let version = try? decoder.decode(SalvagedFormat.self, from: data).formatVersion,
       version > BackgroundAgentTaskStoreSnapshot.currentFormatVersion
     {
       throw BackgroundAgentTaskStoreError.unsupportedFormatVersion(version)
     }
     let backupURL = fileURL.appendingPathExtension("damaged-\(UUID().uuidString.lowercased())")
     try data.write(to: backupURL, options: .withoutOverwriting)
-    let records = salvaged?.records ?? []
+    let salvaged = (try? decoder.decode(SalvagedSnapshot.self, from: data))?.records ?? []
+    let unreadableIDs = Set(salvaged.filter { $0.value == nil }.compactMap(\.id))
+    let records = salvaged.compactMap(\.value).filter { !unreadableIDs.contains($0.id) }
     return BackgroundAgentTaskStoreSalvage(
-      records: records.compactMap(\.value),
-      unreadableRecordCount: records.count { $0.value == nil },
+      records: records,
+      unreadableRecordCount: salvaged.count - records.count,
       backupURL: backupURL
     )
   }
 
+  private struct SalvagedFormat: Decodable {
+    let formatVersion: Int
+  }
+
   private struct SalvagedSnapshot: Decodable {
-    let formatVersion: Int?
     let records: [SalvagedRecord]
   }
 
   private struct SalvagedRecord: Decodable {
+    let id: BackgroundAgentTaskID?
     let value: BackgroundAgentTaskRecord?
 
+    private enum CodingKeys: CodingKey { case id }
+
     init(from decoder: any Decoder) throws {
+      id = try? decoder.container(keyedBy: CodingKeys.self)
+        .decode(BackgroundAgentTaskID.self, forKey: .id)
       value = try? BackgroundAgentTaskRecord(from: decoder)
     }
   }
