@@ -156,7 +156,8 @@ public struct FoundationModelsAgentRetryPolicy: Sendable {
         return false
       }
       #if FOUNDATIONMODELSAGENT_APPLE_UTILITIES
-        if case .httpError(let statusCode, _) = error as? ChatCompletionsLanguageModel.RequestError {
+        if case .httpError(let statusCode, _) = error as? ChatCompletionsLanguageModel.RequestError
+        {
           return statusCode == 429 || (500...599).contains(statusCode)
         }
       #endif
