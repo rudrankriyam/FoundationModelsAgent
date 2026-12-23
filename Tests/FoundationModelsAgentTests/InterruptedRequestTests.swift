@@ -65,11 +65,22 @@ struct InterruptedRequestTests {
       model,
       usesProfile: false,
       configuration: .init(
-        responseTimeout: .seconds(1),
+        responseTimeout: .seconds(60),
         retryPolicy: try .transient(maximumAttempts: 2, delay: .zero)
       )
     )
-    #expect(try await send("Retry", to: session, streaming: streaming) == "next")
+    let isFirst = Mutex(true)
+    let expireFirst: @Sendable (Duration) async throws -> Void = { duration in
+      let expires = isFirst.withLock { first in
+        defer { first = false }
+        return first
+      }
+      guard expires else { return try await Task.sleep(for: duration) }
+      await model.state.waitForFirstRequest()
+    }
+    try await FoundationModelsAgentTimeoutClock.$sleep.withValue(expireFirst) {
+      #expect(try await send("Retry", to: session, streaming: streaming) == "next")
+    }
     #expect(model.state.contexts.count == 2)
     let first = try #require(model.state.contexts.first ?? nil)
     let second = try #require(model.state.contexts.last ?? nil)
@@ -163,42 +174,39 @@ struct InterruptedRequestTests {
   }
 
   @Test(
-    "A timed-out attempt cannot call a tool while its request unwinds", arguments: [false, true])
+    "A stopped attempt cannot call a tool while its request unwinds", arguments: [false, true])
   func callWhileUnwinding(streaming: Bool) async throws {
-    let model = LingeringModel(answersFirst: streaming)
+    let model = LingeringModel()
     defer { model.state.release() }
     let session = try makeSession(
       model, usesProfile: false, configuration: .init(responseTimeout: .seconds(60)))
-    let (expiry, expire) = AsyncStream<Void>.makeStream()
-    let (partials, partial) = AsyncStream<Void>.makeStream()
-    let (handled, finishHandling) = AsyncStream<Void>.makeStream()
-    let untilExpired: @Sendable (Duration) async throws -> Void = { _ in
-      for await _ in expiry { return }
+    let (unwinding, finishUnwinding) = AsyncStream<Void>.makeStream()
+    // The request cannot finish unwinding before its timeout does, and this one ignores the stop.
+    let heldTimeout: @Sendable (Duration) async throws -> Void = { _ in
+      await Task { for await _ in unwinding {} }.value
     }
     let run = Task {
-      try await FoundationModelsAgentTimeoutClock.$sleep.withValue(untilExpired) {
-        guard streaming else { return try await session.respond(to: "Go").content }
-        // The partial handler holds the stream open. `respond` waits for its request.
-        return try await session.respondStreaming(to: Prompt("Go")) { _ in
-          partial.yield()
-          await Task { for await _ in handled {} }.value
-        }.content
+      try await FoundationModelsAgentTimeoutClock.$sleep.withValue(heldTimeout) {
+        try await send("Go", to: session, streaming: streaming)
       }
     }
     await model.state.waitForFirstRequest()
-    if streaming { for await _ in partials { break } }
     let context = try #require(model.state.contexts.first ?? nil)
     let governed = try await GovernedCalls(lineage: context.lineage)
 
-    expire.yield()
-    try await Task.sleep(for: .milliseconds(50))
+    run.cancel()
+    let clock = ContinuousClock()
+    let limit = clock.now.advanced(by: .seconds(5))
+    while context.attempt.isCurrent, clock.now < limit {
+      try await Task.sleep(for: .milliseconds(1))
+    }
     await AgentSessionExecutionContext.$current.withValue(context) {
       await #expect(throws: (any Error).self) { try await governed.callTool() }
       await #expect(throws: (any Error).self) { try await governed.callInProfile() }
     }
     #expect(governed.toolRuns == 0)
 
-    finishHandling.finish()
+    finishUnwinding.finish()
     await #expect(throws: (any Error).self) { try await run.value }
   }
 
@@ -365,7 +373,6 @@ private func prompts(in transcript: Transcript) -> [String] {
 /// Its first request ignores cancellation and stays open until the test releases it.
 private struct LingeringModel: LanguageModel {
   var callsTool = false
-  var answersFirst = false
   let state = LingeringModelState()
   let capabilities = LanguageModelCapabilities([.guidedGeneration, .toolCalling])
   var executorConfiguration: LingeringExecutor.Configuration { .init(state: state) }
@@ -536,10 +543,6 @@ private struct LingeringExecutor: LanguageModelExecutor {
           )
         )
       )
-      return
-    }
-    if model.answersFirst {
-      await channel.send(.response(action: .appendText("first", tokenCount: 1)))
       return
     }
     await state.linger()
