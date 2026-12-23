@@ -1,18 +1,33 @@
 # Changelog
 
-## Unreleased
+## 0.7.0 - Unreleased
 
+- After a stop or timeout, the session continues on a fresh native session. A
+  half answer is no longer saved as a finished turn, and the next message no
+  longer fails because the old request is still running. In profile mode the
+  profile closure runs again.
+- Stopping `respond` no longer waits for a tool that ignores cancellation,
+  beyond 250 ms. The tool's late result is dropped.
+- When a request times out and is retried, a late tool call from the timed-out
+  attempt no longer runs, even if its approval arrives during the retry.
 - In profile mode, a checkpoint saved by 0.6.0 still loads as it was, repeated
   instructions included. At the first message that triggers compaction,
   `transcript()` and the checkpoint shrink to the instructions, the summary
   with your new prompt, and the reply, so older messages are no longer in
   `transcript()`. As before, details from early turns can be lost when history
   is summarized. Keep facts that must last in memory or in the instructions.
-- A stopped streaming answer is no longer saved as a finished turn, and the
-  message after a stop or timeout no longer fails because the old request is
-  still running.
-- When a request times out and is retried, a late tool call from the timed-out
-  attempt no longer runs, even if its approval arrives during the retry.
+- Memory search finds the current value even when many replaced, expired or
+  restricted records match better.
+- The background task queue still loads after the device clock moved back.
+  `startRecoveringReadableTasks()` keeps the readable tasks of a damaged file,
+  and `removeSettledTasks(settledBefore:)` removes finished ones.
+- `maximumAttempts` now gives as many attempts as it says: 1 never ran the
+  task, and 3 gave two. `maximumWallClock` counts only the time spent in
+  attempts, not the time the app was closed.
+- `.transient` also retries 429 and 5xx from Chat Completions when the
+  `AppleUtilities` trait is enabled.
+- Provider dependencies use version ranges instead of exact versions. Claude
+  moves to 0.2.4.
 
 ## 0.6.0 - 2026-11-28
 
