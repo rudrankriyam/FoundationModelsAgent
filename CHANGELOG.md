@@ -7,6 +7,8 @@
   `transcript()` and the checkpoint shrink to the instructions, the summary
   with your new prompt, and the reply, so older messages are no longer in
   `transcript()`.
+- When a request times out and is retried, a late tool call from the timed-out
+  attempt no longer runs, even if its approval arrives during the retry.
 
 ## 0.6.0 - 2026-11-28
 

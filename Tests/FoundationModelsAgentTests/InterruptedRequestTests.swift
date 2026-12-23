@@ -1,8 +1,10 @@
 import Foundation
 import FoundationModels
-import FoundationModelsAgent
+import FoundationModelsAgentTestSupport
 import Synchronization
 import Testing
+
+@testable import FoundationModelsAgent
 
 @Suite("Requests after an interruption")
 struct InterruptedRequestTests {
@@ -53,6 +55,111 @@ struct InterruptedRequestTests {
     )
     #expect(try await send("Retry", to: retrying, streaming: streaming) == "next")
     #expect(retryModel.state.promptTexts == [["Retry"], ["Retry"]])
+  }
+
+  @Test("Only the current attempt of a run can call a tool", arguments: [false, true])
+  func lateCallOfEarlierAttempt(streaming: Bool) async throws {
+    let model = LingeringModel()
+    defer { model.state.release() }
+    let session = try makeSession(
+      model,
+      usesProfile: false,
+      configuration: .init(
+        responseTimeout: .seconds(1),
+        retryPolicy: try .transient(maximumAttempts: 2, delay: .zero)
+      )
+    )
+    #expect(try await send("Retry", to: session, streaming: streaming) == "next")
+    #expect(model.state.contexts.count == 2)
+    let first = try #require(model.state.contexts.first ?? nil)
+    let second = try #require(model.state.contexts.last ?? nil)
+    let runID = first.lineage.runID.rawValue
+    #expect(second.lineage.runID.rawValue == runID)
+
+    let governed = try await GovernedCalls(lineage: first.lineage)
+
+    await AgentSessionExecutionContext.$current.withValue(first) {
+      await #expect(throws: FoundationModelsAgentError.self) { try await governed.callTool() }
+      await #expect(throws: FoundationModelsAgentError.self) { try await governed.callInProfile() }
+      #expect(await governed.runtime.activeRunID() == nil)
+    }
+    #expect(governed.toolRuns == 0)
+    #expect(await !governed.runtime.hasStartedToolInvocation(runID: runID))
+    #expect(
+      await governed.recorder.events(for: runID).allSatisfy { $0.attributes["tool"] == nil })
+
+    try await AgentSessionExecutionContext.$current.withValue(second) {
+      try await governed.callTool()
+      try await governed.callInProfile()
+    }
+    #expect(governed.toolRuns == 1)
+  }
+
+  @Test("An approval that arrives during the next attempt does not run the tool")
+  func lateApproval() async throws {
+    let first = AgentSessionExecutionContextValue(
+      lineage: .root(), childBudget: ChildAgentInvocationBudget(), maximumChildDepth: .max)
+    // Ends the first attempt while its call waits for the approval.
+    let governed = try await GovernedCalls(lineage: first.lineage) { first.attempt.end() }
+
+    await AgentSessionExecutionContext.$current.withValue(first) {
+      await #expect(throws: CancellationError.self) { try await governed.callTool() }
+    }
+    #expect(governed.toolRuns == 0)
+
+    let profileCall = AgentSessionExecutionContextValue(
+      lineage: first.lineage, childBudget: first.childBudget, maximumChildDepth: .max)
+    let profile = try await GovernedCalls(lineage: first.lineage) { profileCall.attempt.end() }
+    await AgentSessionExecutionContext.$current.withValue(profileCall) {
+      await #expect(throws: CancellationError.self) { try await profile.callInProfile() }
+    }
+  }
+
+  @Test(
+    "A tool does not run when its attempt ends while an event is handled",
+    arguments: [
+      (FoundationModelsAgentEventKind.toolExecutionStarted, nil),
+      (.toolExecutionStarted, Duration.seconds(5)),
+      (.profileToolAllowed, nil),
+      (.nativeToolCallRecorded, nil),
+    ])
+  func attemptEndsDuringEvent(
+    kind: FoundationModelsAgentEventKind, executionTimeout: Duration?
+  ) async throws {
+    let calls = ToolRunCount()
+    let tool = CountedTool { calls.value.withLock { $0 += 1 } }
+    let model = RecordedLanguageModel(steps: [
+      .toolCall(name: tool.name, argumentsJSON: #"{"value":"x"}"#), .response(text: "done"),
+    ])
+    let instrumentation = AgentSessionInstrumentationConfiguration(
+      sink: ClosureAgentSessionInstrumentationSink { event in
+        guard event.sourceEventKind == kind else { return }
+        AgentSessionExecutionContext.current?.attempt.end()
+      })
+    let session =
+      kind == .toolExecutionStarted
+      ? try AgentSession(
+        model: model,
+        tools: [tool],
+        toolConfiguration: .init(executionTimeout: executionTimeout),
+        instrumentation: instrumentation
+      )
+      : try AgentSession(
+        checkpointCompatibilityID: "ended-v1",
+        toolGovernance: kind == .profileToolAllowed
+          ? .init(trusting: DynamicProfileToolRegistry(tools: [tool])) : nil,
+        instrumentation: instrumentation
+      ) {
+        LanguageModelSession.Profile { tool }.model(model)
+      }
+
+    await #expect(throws: (any Error).self) { try await session.respond(to: "Go") }
+
+    #expect(calls.value.withLock { $0 } == 0)
+    let events = try #require(await session.lastRun()).events.map(\.kind)
+    #expect(events.contains(kind))
+    if kind == .toolExecutionStarted { #expect(events.contains(.toolExecutionFailed)) }
+    if kind == .profileToolAllowed { #expect(events.contains(.profileToolApprovalFailed)) }
   }
 
   @Test(
@@ -170,9 +277,13 @@ private final class LingeringModelState: Sendable {
   private let request = AsyncStream<Void>.makeStream()
   private let tool = AsyncStream<Void>.makeStream()
 
+  private let requestContexts = Mutex<[AgentSessionExecutionContextValue?]>([])
+
   var promptTexts: [[String]] { requests.withLock { $0 } }
+  var contexts: [AgentSessionExecutionContextValue?] { requestContexts.withLock { $0 } }
 
   func beginRequest(_ transcript: Transcript) -> Int {
+    requestContexts.withLock { $0.append(AgentSessionExecutionContext.current) }
     let count = requests.withLock { requests in
       requests.append(prompts(in: transcript))
       return requests.count
@@ -194,6 +305,83 @@ private final class LingeringModelState: Sendable {
     let stream = released.stream
     await Task { for await _ in stream {} }.value
     finished.withLock { $0 = true }
+  }
+}
+
+/// Calls the governed tool and the profile hook directly, without a native session.
+private final class GovernedCalls: Sendable {
+  let runtime = FoundationModelsAgentToolRuntime(maximumCallsPerRun: nil)
+  let recorder = FoundationModelsAgentEventRecorder(
+    observers: [],
+    redactionPolicy: .standard,
+    deliveryConfiguration: .default,
+    instrumentationConfiguration: .disabled
+  )
+  private let runs: ToolRunCount
+  private let tool: FoundationModelsAgentGovernedTool
+  private let profileRuntime: DynamicProfileToolGovernanceRuntime
+  private let arguments: GeneratedContent
+
+  var toolRuns: Int { runs.value.withLock { $0 } }
+
+  init(
+    lineage: AgentRunLineage, beforeApproval: @escaping @Sendable () -> Void = {}
+  ) async throws {
+    let runs = ToolRunCount()
+    self.runs = runs
+    let counted = CountedTool { runs.value.withLock { $0 += 1 } }
+    arguments = try GeneratedContent(json: #"{"value":"x"}"#)
+    tool = FoundationModelsAgentGovernedTool(
+      base: FoundationModelsAgentAnyTool(counted),
+      manifest: try FoundationModelsAgentToolManifest(tool: counted),
+      configuration: .init(
+        policy: ApprovalRequiredToolPolicy(
+          provider: ClosureFoundationModelsAgentApprovalProvider { _ in
+            beforeApproval()
+            return .approve
+          })),
+      runtime: runtime,
+      recorder: recorder
+    )
+    profileRuntime = DynamicProfileToolGovernanceRuntime(
+      configuration: try .init(
+        trusting: DynamicProfileToolRegistry(tools: [counted]),
+        authorizer: ClosureDynamicProfileToolAuthorizer { _ in
+          beforeApproval()
+          return .allow
+        }))
+    let runID = lineage.runID.rawValue
+    await recorder.begin(lineage: lineage, message: "Run started.")
+    await runtime.begin(runID: runID)
+    await profileRuntime.begin(runID: runID, recorder: recorder)
+  }
+
+  func callTool() async throws { _ = try await tool.call(arguments: arguments) }
+
+  func callInProfile() async throws {
+    try await profileRuntime.authorize(
+      Transcript.ToolCall(id: "call_0", toolName: tool.name, arguments: arguments))
+  }
+}
+
+private final class ToolRunCount: Sendable {
+  let value = Mutex(0)
+}
+
+private struct CountedTool: Tool {
+  let name = "count"
+  let description = "Counts its calls."
+  let action: @Sendable () -> Void
+
+  @Generable
+  struct Arguments {
+    let value: String
+  }
+
+  @concurrent
+  func call(arguments: Arguments) async throws -> String {
+    action()
+    return "counted"
   }
 }
 
