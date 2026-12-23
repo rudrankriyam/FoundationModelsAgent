@@ -428,6 +428,12 @@ struct FoundationModelsAgentAnyTool: Sendable {
   }
 }
 
+package enum FoundationModelsAgentTimeoutClock {
+  @TaskLocal package static var sleep: @Sendable (Duration) async throws -> Void = {
+    try await Task.sleep(for: $0)
+  }
+}
+
 struct FoundationModelsAgentTimeoutMarker: Error, Sendable {}
 
 func withFoundationModelsAgentTimeout<Value: Sendable>(
@@ -437,7 +443,7 @@ func withFoundationModelsAgentTimeout<Value: Sendable>(
   try await withThrowingTaskGroup(of: Value.self) { group in
     group.addTask { try await operation() }
     group.addTask {
-      try await Task.sleep(for: duration)
+      try await FoundationModelsAgentTimeoutClock.sleep(duration)
       throw FoundationModelsAgentTimeoutMarker()
     }
     guard let result = try await group.next() else {
