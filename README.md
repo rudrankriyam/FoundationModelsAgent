@@ -1071,6 +1071,24 @@ typed value and audited run. Response timeouts apply to streaming. A failed
 stream may retry only before its first partial response and before any governed
 tool begins, preventing duplicate UI output or side effects.
 
+### Stopping a response
+
+Cancelling a response, or reaching `responseTimeout`, leaves the native session
+behind and continues on a new one with the finished turns, instructions, and
+tools. The next message therefore works even while the model is still stopping.
+
+- With the default `.revert` policy, the next message sees nothing of the
+  stopped turn: not its prompt, partial reply, or tool calls. A tool that
+  already ran keeps its effects.
+- With `.preserve`, the next message sees whatever the native transcript held
+  when the response stopped.
+- In profile mode the profile closure runs again, so state kept inside the
+  profile starts over, as it does after `reset()`.
+
+On macOS 27.0.1, a native session reports `isResponding == false` as soon as its
+stream is cancelled, although the model is still working. Another request on
+that session then fails with "Session ended without producing a response".
+
 ## Provider Traits
 
 Every conforming `LanguageModel` already works with `AgentSession`. The
