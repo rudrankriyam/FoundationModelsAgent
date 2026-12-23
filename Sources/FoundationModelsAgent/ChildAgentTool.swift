@@ -1,5 +1,6 @@
 import Foundation
 import FoundationModels
+import Synchronization
 
 /// The bounded task sent by a parent model to a foreground child agent.
 @Generable
@@ -407,14 +408,42 @@ struct AgentSessionExecutionContextValue: Sendable {
   let lineage: AgentRunLineage
   let childBudget: ChildAgentInvocationBudget
   let maximumChildDepth: Int
+  var attempt = AgentModelAttempt()
+}
+
+/// One model attempt of a run. An attempt that timed out can still ask for a tool during the next.
+final class AgentModelAttempt: Sendable {
+  private let ended = Mutex(false)
+  var isCurrent: Bool { !ended.withLock { $0 } }
+  func end() { ended.withLock { $0 = true } }
 }
 
 enum AgentSessionExecutionContext {
   @TaskLocal static var current: AgentSessionExecutionContextValue?
 
-  /// False for a tool that an interrupted run left behind and that is still running.
+  /// False for a tool that an interrupted run or attempt left behind and that is still running.
   static func belongs(to runID: UUID?) -> Bool {
+    isRun(runID) && current?.attempt.isCurrent ?? true
+  }
+
+  static func isRun(_ runID: UUID?) -> Bool {
     current.map { $0.lineage.runID.rawValue == runID } ?? true
+  }
+
+  /// Call this directly before a tool runs. Anything awaited in between can outlast the attempt.
+  static func checkAttempt(of runID: UUID) throws {
+    try Task.checkCancellation()
+    guard belongs(to: runID) else { throw CancellationError() }
+  }
+
+  static func withAttempt<Value>(
+    _ attempt: AgentModelAttempt,
+    isolation: isolated (any Actor)? = #isolation,
+    operation: () async throws -> Value
+  ) async throws -> Value {
+    var context = current
+    context?.attempt = attempt
+    return try await $current.withValue(context, operation: operation, isolation: isolation)
   }
 }
 

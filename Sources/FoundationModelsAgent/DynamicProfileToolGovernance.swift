@@ -211,6 +211,9 @@
     public func body(content: Content) -> some LanguageModelSession.DynamicProfile {
       content.onToolCall { call in
         try await runtime.authorize(call)
+        if AgentSessionExecutionContext.current?.attempt.isCurrent == false {
+          throw CancellationError()
+        }
       }
     }
   }
@@ -325,6 +328,16 @@
       switch decision {
       case .allow:
         await record(call: call, manifest: manifest, kind: .profileToolAllowed)
+        guard AgentSessionExecutionContext.belongs(to: activeRunID) else {
+          await record(
+            call: call,
+            manifest: manifest,
+            kind: .profileToolApprovalFailed,
+            message: "The attempt ended before the approved tool could run.",
+            error: CancellationError()
+          )
+          throw CancellationError()
+        }
       case .deny(let reason):
         let error = DynamicProfileToolGovernanceError.denied(
           toolName: call.toolName,
@@ -343,7 +356,7 @@
       error: (any Error)? = nil
     ) async {
       guard let activeRunID, let recorder,
-        AgentSessionExecutionContext.belongs(to: activeRunID)
+        AgentSessionExecutionContext.isRun(activeRunID)
       else {
         return
       }

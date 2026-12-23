@@ -540,6 +540,10 @@ let agent = try AgentSession(
 )
 ```
 
+When an attempt ends while the user decides, the provider is told only through
+task cancellation. Approving then does nothing, and a retry asks again with a
+new `invocationID`.
+
 `FoundationModelsAgentToolManifest` hashes the native tool name, description, and encoded
 `GenerationSchema`. Persist approved digests and enforce them with
 `TrustedToolManifestPolicy` to detect a changed tool contract.
