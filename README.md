@@ -1109,9 +1109,11 @@ late result does not reach the transcript, events, or checkpoint.
 - In profile mode the profile closure runs again, so state kept inside the
   profile starts over, as it does after `reset()`.
 
-On macOS 27.0.1, a native session reports `isResponding == false` as soon as its
-stream is cancelled, although the model is still working. Another request on
-that session then fails with "Session ended without producing a response".
+On macOS 27.0.1, a native `LanguageModelSession` reports `isResponding == false`
+as soon as its stream is cancelled, before it has finished cleaning up. A request
+sent to that same session at that moment can fail with "Session ended without
+producing a response" or disappear from its transcript. On macOS 27.3 it can
+fail with `concurrentRequests`. A new session avoids both.
 
 ## Provider Traits
 
