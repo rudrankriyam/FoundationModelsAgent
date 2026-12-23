@@ -21,6 +21,7 @@ public actor BackgroundAgentTaskCoordinator {
   private var isPersisting = false
   private var persistenceWaiters: [CheckedContinuation<Void, Never>] = []
   private var hasStarted = false
+  private var recoveryReport = BackgroundAgentTaskRecoveryReport()
 
   public init(
     store: any BackgroundAgentTaskStore,
@@ -47,7 +48,8 @@ public actor BackgroundAgentTaskCoordinator {
   /// Call this when `start()` throws ``BackgroundAgentTaskStoreError/corruptedStore(_:)``.
   /// ``FileBackgroundAgentTaskStore`` copies the damaged file aside before anything is
   /// rewritten. A kept task whose parent is lost becomes a root task. On a healthy store this
-  /// is the same as `start()`.
+  /// is the same as `start()`. If scheduling fails after a recovery, call this again to get the
+  /// same report.
   @discardableResult
   public func startRecoveringReadableTasks() async throws -> BackgroundAgentTaskRecoveryReport {
     try await start(recoveringDamagedStore: true)
@@ -57,7 +59,6 @@ public actor BackgroundAgentTaskCoordinator {
   private func start(
     recoveringDamagedStore: Bool
   ) async throws -> BackgroundAgentTaskRecoveryReport {
-    var report = BackgroundAgentTaskRecoveryReport()
     await acquirePersistenceAccess()
     var holdsPersistenceAccess = true
     defer {
@@ -69,7 +70,7 @@ public actor BackgroundAgentTaskCoordinator {
       releasePersistenceAccess()
       holdsPersistenceAccess = false
       try await resume()
-      return report
+      return recoveryReport
     }
 
     var loadedRecords: [BackgroundAgentTaskID: BackgroundAgentTaskRecord] = [:]
@@ -86,7 +87,7 @@ public actor BackgroundAgentTaskCoordinator {
       let repaired = Self.readableRecords(in: salvage.records)
       loadedRecords = repaired.records
       loadedNextSequence = repaired.nextSequence
-      report = BackgroundAgentTaskRecoveryReport(
+      recoveryReport = BackgroundAgentTaskRecoveryReport(
         recoveredTaskIDs: repaired.records.values.sorted { $0.sequence < $1.sequence }.map(\.id),
         droppedRecordCount: salvage.unreadableRecordCount + repaired.droppedCount,
         backupURL: salvage.backupURL,
@@ -97,7 +98,7 @@ public actor BackgroundAgentTaskCoordinator {
     if hasSnapshot {
       let recovery = recoverInterruptedTasks(force: true, in: loadedRecords)
       loadedRecords = recovery.records
-      if recovery.changed || report.wasDamaged {
+      if recovery.changed || recoveryReport.wasDamaged {
         holdsPersistenceAccess = false
         try await commit(records: loadedRecords, nextSequence: loadedNextSequence)
       } else {
@@ -116,7 +117,7 @@ public actor BackgroundAgentTaskCoordinator {
       holdsPersistenceAccess = false
     }
     try await scheduleEligibleTasks()
-    return report
+    return recoveryReport
   }
 
   /// Removes settled tasks that ended before `date` and returns their IDs.
@@ -132,7 +133,7 @@ public actor BackgroundAgentTaskCoordinator {
     var updatedRecords = records
     var removed: [BackgroundAgentTaskID] = []
     for record in records.values.sorted(by: { $0.depth > $1.depth }) {
-      guard record.state.isTerminal, running[record.id] == nil,
+      guard record.state.isTerminal,
         let settledAt = record.settledAt, settledAt < date,
         !updatedRecords.values.contains(where: { $0.parentTaskID == record.id })
       else {
@@ -1198,8 +1199,10 @@ public actor BackgroundAgentTaskCoordinator {
 
   private static func isDamage(_ error: any Error) -> Bool {
     if case .corruptedStore = error as? BackgroundAgentTaskStoreError { return true }
-    if case .duplicateTaskID = error as? BackgroundAgentTaskCoordinatorError { return true }
-    return false
+    switch error as? BackgroundAgentTaskCoordinatorError {
+    case .duplicateTaskID, .taskResultMismatch: return true
+    default: return false
+    }
   }
 
   private static func validatedRecords(
