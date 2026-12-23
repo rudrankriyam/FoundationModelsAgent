@@ -9,7 +9,9 @@
 - Stopping `respond` no longer waits for a tool that ignores cancellation,
   beyond 250 ms. The tool's late result is dropped.
 - When a request times out and is retried, a late tool call from the timed-out
-  attempt no longer runs, even if its approval arrives during the retry.
+  attempt no longer runs, even if its approval arrives during the retry. A child
+  agent that is still running makes no more tool calls once its parent is
+  stopped or times out.
 - In profile mode, a checkpoint saved by 0.6.0 still loads as it was, repeated
   instructions included. At the first message that triggers compaction,
   `transcript()` and the checkpoint shrink to the instructions, the summary
