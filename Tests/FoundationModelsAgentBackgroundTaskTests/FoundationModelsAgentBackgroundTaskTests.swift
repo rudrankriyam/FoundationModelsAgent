@@ -869,26 +869,62 @@ struct FoundationModelsAgentBackgroundTaskTests {
   @Test("A cancelled task can be removed while its execution unwinds")
   func removesUnwindingTask() async throws {
     let gate = ExecutionGate()
-    let coordinator = try BackgroundAgentTaskCoordinator(
-      store: InMemoryBackgroundAgentTaskStore()
-    ) { task, _ in
-      await gate.run(task)
-      return try successfulOutcome(for: task)
-    }
-    let id = try await coordinator.submit(
-      BackgroundAgentTaskRequest(
-        prompt: "unwinding",
-        ownerID: "owner",
-        parentLineage: testParentLineage,
-        recoveryPolicy: .readOnly
-      )
-    )
+    let coordinator = try makeSingleSlotCoordinator(gate: gate)
+    let id = try await coordinator.submit(makeRequest(prompt: "unwinding"))
     await gate.waitForStartedCount(1)
     try await coordinator.cancel(id)
 
     #expect(try await coordinator.removeSettledTasks() == [id])
+    // The only slot is free again once the old execution has finished.
+    let next = try await coordinator.submit(makeRequest(prompt: "next"))
     await gate.releaseAll()
+    #expect(try await coordinator.waitForSettlement(of: next).state == .completed)
     #expect(await coordinator.record(for: id) == nil)
+  }
+
+  @Test("A removed task's ID is refused until its old execution has finished")
+  func refusesIDOfUnwindingTask() async throws {
+    let gate = ExecutionGate()
+    let coordinator = try makeSingleSlotCoordinator(gate: gate)
+    let id = try await coordinator.submit(makeRequest(prompt: "unwinding"))
+    await gate.waitForStartedCount(1)
+    try await coordinator.cancel(id)
+    #expect(try await coordinator.removeSettledTasks() == [id])
+
+    await #expect(throws: BackgroundAgentTaskCoordinatorError.duplicateTaskID(id)) {
+      try await coordinator.submit(makeRequest(id: id, prompt: "again"))
+    }
+
+    let next = try await coordinator.submit(makeRequest(prompt: "next"))
+    await gate.releaseAll()
+    _ = try await coordinator.waitForSettlement(of: next)
+    _ = try await coordinator.submit(makeRequest(id: id, prompt: "again"))
+    #expect(try await coordinator.waitForSettlement(of: id).state == .completed)
+  }
+
+  private func makeSingleSlotCoordinator(
+    gate: ExecutionGate
+  ) throws -> BackgroundAgentTaskCoordinator {
+    try BackgroundAgentTaskCoordinator(
+      store: InMemoryBackgroundAgentTaskStore(),
+      configuration: .init(maximumConcurrentTasks: 1)
+    ) { task, _ in
+      if task.prompt == "unwinding" { await gate.run(task) }
+      return try successfulOutcome(for: task)
+    }
+  }
+
+  private func makeRequest(
+    id: BackgroundAgentTaskID = BackgroundAgentTaskID(),
+    prompt: String
+  ) -> BackgroundAgentTaskRequest {
+    BackgroundAgentTaskRequest(
+      id: id,
+      prompt: prompt,
+      ownerID: "owner",
+      parentLineage: testParentLineage,
+      recoveryPolicy: .readOnly
+    )
   }
 
   @Test("Settled tasks can be removed without touching unfinished work")
