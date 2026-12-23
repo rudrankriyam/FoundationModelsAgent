@@ -1884,11 +1884,22 @@ public actor AgentSession {
     after previousTranscript: Transcript
   ) -> [Transcript.Entry] {
     let entries = Array(transcript)
-    if sessionMode == .dynamicProfile {
-      let previousIDs = Set(previousTranscript.map(\.id))
-      return entries.filter { !previousIDs.contains($0.id) }
+    let previousEntryIDs = previousTranscript.map(\.id)
+    let previousEntryCount = previousEntryIDs.count
+    if sessionMode == .dynamicProfile,
+      !entries.prefix(previousEntryCount).map(\.id).elementsEqual(previousEntryIDs)
+    {
+      // The profile rewrote its history. A tool output takes its call's ID, which a server can
+      // repeat in later turns, so everything from this run's prompt on counts as new.
+      let previousIDs = Set(previousEntryIDs)
+      let promptIndex =
+        entries.lastIndex { entry in
+          if case .prompt = entry { true } else { false }
+        } ?? entries.endIndex
+      return entries.enumerated().filter { index, entry in
+        index >= promptIndex || !previousIDs.contains(entry.id)
+      }.map(\.element)
     }
-    let previousEntryCount = Array(previousTranscript).count
     guard entries.count >= previousEntryCount else { return entries }
     return Array(entries.dropFirst(previousEntryCount))
   }

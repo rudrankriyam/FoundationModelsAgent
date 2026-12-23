@@ -83,12 +83,13 @@ private struct TestDynamicProfile: LanguageModelSession.DynamicProfile {
 
 private actor PluginEntryCapture: AgentSessionPlugin {
   nonisolated let identifier = "entry-capture"
-  private(set) var lastEntryCount = 0
+  private(set) var lastEntries: [Transcript.Entry] = []
+  var lastEntryCount: Int { lastEntries.count }
 
   func didComplete(
     _ completion: FoundationModelsAgentPluginCompletion
   ) async throws -> [FoundationModelsAgentPluginEvent] {
-    lastEntryCount = completion.transcriptEntries.count
+    lastEntries = completion.transcriptEntries
     return []
   }
 }
@@ -973,7 +974,46 @@ struct FoundationModelsAgentTests {
       #expect(Set(transcript.map(\.id)).count == transcript.count)
       let checkpoint = try #require(await store.loadCheckpoint(for: "conversation"))
       #expect(Array(checkpoint.transcript) == transcript)
-      #expect(await capture.lastEntryCount == (turn == 0 ? 3 : 2))
+      #expect(await capture.lastEntryCount == 2)
+    }
+  }
+
+  @Test(
+    "Profile runs report their tool output when a server repeats its call IDs",
+    arguments: [false, true], [100, 6]
+  )
+  func profileRunsWithRepeatedToolCallIDs(streaming: Bool, compactionThreshold: Int) async throws {
+    let capture = PluginEntryCapture()
+    let model = RecordedLanguageModel(
+      steps: (0..<3).flatMap { turn in
+        [
+          .toolCall(id: "call_0", name: "echo", argumentsJSON: #"{"value":"turn"}"#),
+          .response(text: "answer \(turn)"),
+        ]
+      })
+    let session = try AgentSession(
+      checkpointCompatibilityID: "repeated-call-ids-v1", plugins: [capture]
+    ) {
+      TestToolDynamicProfile(model: model, tool: EchoTool(counter: InvocationCounter()))
+        .modifier(CompactingHistoryModifier(entryThreshold: compactionThreshold))
+    }
+
+    for turn in 0..<3 {
+      if streaming {
+        _ = try await session.respondStreaming(to: Prompt("question \(turn)")) { _ in }
+      } else {
+        _ = try await session.respond(to: "question \(turn)")
+      }
+      let kinds = await capture.lastEntries.compactMap { entry -> String? in
+        switch entry {
+        case .prompt: "prompt"
+        case .toolCalls: "toolCalls"
+        case .toolOutput: "toolOutput"
+        case .response: "response"
+        default: nil
+        }
+      }
+      #expect(kinds == ["prompt", "toolCalls", "toolOutput", "response"])
     }
   }
 
