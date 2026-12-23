@@ -110,17 +110,18 @@ its own running table.
 | any state after a non-idempotent mutation boundary | Settle as `ambiguousAfterCrash` |
 
 The coordinator never turns `ambiguousAfterCrash` back into queued work.
-
-`start()` throws `corruptedStore` when the file is damaged and leaves it
-untouched. The app can then call `startRecoveringReadableTasks()`, which copies
-the file aside, keeps every readable and consistent task, and reports what it
-dropped. A task whose parent is lost becomes a root task. A file written by a
-newer version of the package is never treated as damaged.
 Inspect the external system, then submit a new task only after the app knows
 whether the effect happened.
 
 Recovery runs only when the app calls `start()` or `resume()`. The package does
 not install a timer that wakes expired leases.
+
+`start()` throws `corruptedStore` when the file is damaged and leaves it
+untouched. The app can then call `startRecoveringReadableTasks()`, which copies
+the file aside, keeps every readable and consistent task, and reports what it
+dropped. If the file holds several copies of one task, none of them is kept or
+run. A task whose parent is lost becomes a root task. A file written by a newer
+version of the package is never treated as damaged.
 
 ## Side-effect protocol
 
