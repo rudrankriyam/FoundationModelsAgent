@@ -1118,8 +1118,7 @@ late result does not reach the transcript, events, or checkpoint.
   when the response stopped.
 - In profile mode the profile closure runs again, so state kept inside the
   profile starts over, as it does after `reset()`. This also happens when the
-  stop arrives before the native call starts, and when a tool throws
-  `CancellationError`.
+  stop arrives before the native call starts.
 
 On macOS 27.0.1, a native `LanguageModelSession` reports `isResponding == false`
 as soon as its stream is cancelled, before it has finished cleaning up. A request
