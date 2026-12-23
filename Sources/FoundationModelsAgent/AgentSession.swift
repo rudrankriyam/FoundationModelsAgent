@@ -234,6 +234,8 @@ public actor AgentSession {
     let governanceRuntime = governanceModifier?.runtime
     let revision = Self.makeProfileRevision(checkpointCompatibilityID)
     let previousRevision = Self.makePreviousProfileRevision(checkpointCompatibilityID)
+    // The hooks throw for a tool that an interrupted run left behind, so that its session stops
+    // there instead of asking the model to continue.
     let makeSession: SessionFactory = { transcript in
       let profile = makeProfile()
       if let governanceModifier {
@@ -241,7 +243,7 @@ public actor AgentSession {
           profile
           .modifier(governanceModifier)
           .onToolCall { call in
-            guard let runID = await runtime.activeRunID() else { return }
+            guard let runID = await runtime.activeRunID() else { throw CancellationError() }
             await recorder.record(
               runID: runID,
               kind: .nativeToolCallRecorded,
@@ -254,7 +256,7 @@ public actor AgentSession {
             )
           }
           .onToolOutput { call, _ in
-            guard let runID = await runtime.activeRunID() else { return }
+            guard let runID = await runtime.activeRunID() else { throw CancellationError() }
             await recorder.record(
               runID: runID,
               kind: .nativeToolOutputRecorded,
@@ -274,7 +276,7 @@ public actor AgentSession {
       let observedProfile =
         profile
         .onToolCall { call in
-          guard let runID = await runtime.activeRunID() else { return }
+          guard let runID = await runtime.activeRunID() else { throw CancellationError() }
           await recorder.record(
             runID: runID,
             kind: .nativeToolCallRecorded,
@@ -287,7 +289,7 @@ public actor AgentSession {
           )
         }
         .onToolOutput { call, _ in
-          guard let runID = await runtime.activeRunID() else { return }
+          guard let runID = await runtime.activeRunID() else { throw CancellationError() }
           await recorder.record(
             runID: runID,
             kind: .nativeToolOutputRecorded,

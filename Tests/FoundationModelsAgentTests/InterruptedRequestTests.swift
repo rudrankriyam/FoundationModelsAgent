@@ -85,7 +85,7 @@ struct InterruptedRequestTests {
     #expect(try await send("Last", to: session, streaming: streaming) == "next")
     await session.flushObservers()
 
-    #expect(model.state.promptTexts.last == ["Next", "Last"])
+    #expect(model.state.promptTexts == [["Stop me"], ["Next"], ["Next", "Last"]])
     #expect(prompts(in: try await session.transcript()) == ["Next", "Last"])
     let later = observed.withLock { Array($0.dropFirst(eventCount)) }
     #expect(later.allSatisfy { $0.attributes["tool"] == nil })
