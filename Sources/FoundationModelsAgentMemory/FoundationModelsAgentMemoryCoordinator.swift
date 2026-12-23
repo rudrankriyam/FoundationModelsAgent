@@ -672,7 +672,9 @@ actor FoundationModelsAgentMemoryRuntime {
         attributes: ["record_count": String(results.count)]
       )
     )
-    return results
+    // Records can also change while a slow observer handles the events.
+    let currentIDs = Set(try await disclosableRecords(ids: results.map(\.id)).map(\.id))
+    return results.filter { currentIDs.contains($0.id) }
   }
 
   func format(_ results: [FoundationModelsAgentMemorySearchResult]) -> String {

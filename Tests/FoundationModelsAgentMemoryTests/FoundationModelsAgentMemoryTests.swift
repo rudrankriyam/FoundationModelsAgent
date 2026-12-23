@@ -402,6 +402,27 @@ struct FoundationModelsAgentMemoryTests {
     #expect(!results.contains { $0.id == record.id })
   }
 
+  @Test("A record forgotten while an observer handles a search event is not returned")
+  func searchRechecksAfterObservers() async throws {
+    let scope = try makeScope()
+    let store = InMemoryFoundationModelsAgentMemoryStore()
+    let record = try makeRecord(scope: scope, content: "favorite color is blue")
+    let coordinator = FoundationModelsAgentMemoryCoordinator(
+      scope: scope,
+      store: store,
+      disclosurePolicy: .init(destination: .onDevice),
+      observers: [
+        ClosureFoundationModelsAgentMemoryObserver { event in
+          guard event.kind == .retrievalCompleted else { return }
+          _ = try? await store.tombstone(id: record.id, in: scope, reason: nil)
+        }
+      ]
+    )
+    try await store.save(record)
+
+    #expect(try await coordinator.search("favorite color").isEmpty)
+  }
+
   @Test("Context packing is bounded, delimited, and records source identifiers")
   func boundedContext() async throws {
     let scope = try makeScope()
