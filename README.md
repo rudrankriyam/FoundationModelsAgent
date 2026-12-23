@@ -1207,6 +1207,23 @@ projects can add the desired upstream provider package directly and pass its
 `LanguageModel` to `AgentSession`; the helper product is optional and adds
 no runtime capability.
 
+### What `.transient` retries
+
+| Failure | Chat Completions | Claude | Gemini |
+| --- | --- | --- | --- |
+| 429 | Yes | Yes | Yes |
+| 500, 503 | Yes | No | No |
+| 529 | Yes | Yes | No |
+| 400, 401 | No | No | No |
+| Dropped connection | No | No | No |
+
+Chat Completions HTTP errors (429 and 5xx) are retried only when the
+`AppleUtilities` trait is enabled. Without it they are thrown after the first
+request. By default, nothing is sent again once words were shown or a tool ran.
+
+A reply that the server cuts off without an end marker arrives as a normal
+answer.
+
 ## Test without keys or Apple Intelligence
 
 `FoundationModelsAgentTestSupport` contains a native `RecordedLanguageModel` and executor.
