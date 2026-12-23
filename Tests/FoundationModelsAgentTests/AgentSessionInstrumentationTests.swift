@@ -248,7 +248,7 @@ struct AgentSessionInstrumentationTests {
         policy: ApprovalRequiredToolPolicy(
           provider: ClosureFoundationModelsAgentApprovalProvider { _ in
             await signal.markStarted()
-            try await Task.sleep(for: .seconds(1))
+            try await Task.sleep(for: .seconds(60))
             return .approve
           }
         )

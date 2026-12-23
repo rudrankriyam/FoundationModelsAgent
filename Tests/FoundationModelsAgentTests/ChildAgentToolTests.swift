@@ -224,7 +224,7 @@ struct ChildAgentToolTests {
   func cancellation() async throws {
     let capture = ChildSessionCapture()
     let model = RecordedLanguageModel(steps: [
-      .delayedResponse(text: "too late", delay: .seconds(1))
+      .delayedResponse(text: "too late", delay: .seconds(60))
     ])
     let definition = try ChildAgentDefinition(
       identifier: "slow_child",
@@ -255,21 +255,22 @@ struct ChildAgentToolTests {
 
   @Test("Applies a wall-clock timeout to the whole child consultation")
   func timeout() async throws {
+    let model = RecordedLanguageModel(steps: [
+      .delayedResponse(text: "too late", delay: .seconds(60))
+    ])
     let definition = try ChildAgentDefinition(
       identifier: "timed_child",
       description: "Exceeds its consultation deadline.",
       limits: ChildAgentLimits(wallClockTimeout: .milliseconds(10))
     ) { _ in
-      try AgentSession(
-        model: RecordedLanguageModel(steps: [
-          .delayedResponse(text: "too late", delay: .seconds(1))
-        ])
-      )
+      try AgentSession(model: model)
     }
 
-    let result = try await ChildAgentTool(definition: definition).call(
-      arguments: ChildAgentRequest(task: "Take too long.")
-    )
+    let result = try await withTimeouts(expiringAfterRequestTo: model) {
+      try await ChildAgentTool(definition: definition).call(
+        arguments: ChildAgentRequest(task: "Take too long.")
+      )
+    }
 
     #expect(result.status == .timedOut)
     #expect(result.taskResult.failureReason?.code == "wall_clock_timeout")
@@ -279,7 +280,7 @@ struct ChildAgentToolTests {
   func parentCancellationCascades() async throws {
     let capture = ChildSessionCapture()
     let childModel = RecordedLanguageModel(steps: [
-      .delayedResponse(text: "too late", delay: .seconds(1))
+      .delayedResponse(text: "too late", delay: .seconds(60))
     ])
     let childDefinition = try ChildAgentDefinition(
       identifier: "cancelled_child",
@@ -817,12 +818,12 @@ struct ChildAgentToolTests {
   func parentTimeoutCascades() async throws {
     let capture = ChildSessionCapture()
     let childModel = RecordedLanguageModel(steps: [
-      .delayedResponse(text: "late", delay: .seconds(1))
+      .delayedResponse(text: "late", delay: .seconds(60))
     ])
     let definition = try ChildAgentDefinition(
       identifier: "parent_timeout_child",
       description: "Is cancelled by the parent deadline.",
-      limits: ChildAgentLimits(wallClockTimeout: .seconds(5))
+      limits: ChildAgentLimits(wallClockTimeout: nil)
     ) { _ in
       let session = try AgentSession(model: childModel)
       await capture.append(session)
@@ -842,7 +843,9 @@ struct ChildAgentToolTests {
     )
 
     await #expect(throws: FoundationModelsAgentError.self) {
-      _ = try await parent.respond(to: "Consult.")
+      try await withTimeouts(expiringAfterRequestTo: childModel) {
+        _ = try await parent.respond(to: "Consult.")
+      }
     }
     let child = try #require(await capture.last)
     let run = try #require(await child.lastRun())
