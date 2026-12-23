@@ -356,6 +356,10 @@ let agent = try AgentSession(
 }
 ```
 
+Compacted profile sessions save only the compacted history. Details from early
+turns can be lost when history is summarized. Keep facts that must last in
+memory or in the instructions.
+
 Those are Apple's native profile modifiers, not implementations supplied or
 replaced by FoundationModelsAgent. Avoid `rollingWindow(entries:)` in a profile
 that relies on instructions or tools. It keeps the last entries of the whole
