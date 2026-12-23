@@ -6,7 +6,11 @@
   instructions included. At the first message that triggers compaction,
   `transcript()` and the checkpoint shrink to the instructions, the summary
   with your new prompt, and the reply, so older messages are no longer in
-  `transcript()`.
+  `transcript()`. As before, details from early turns can be lost when history
+  is summarized. Keep facts that must last in memory or in the instructions.
+- A stopped streaming answer is no longer saved as a finished turn, and the
+  message after a stop or timeout no longer fails because the old request is
+  still running.
 - When a request times out and is retried, a late tool call from the timed-out
   attempt no longer runs, even if its approval arrives during the retry.
 

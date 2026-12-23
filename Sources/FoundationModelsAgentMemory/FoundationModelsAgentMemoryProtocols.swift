@@ -114,6 +114,7 @@ public enum FoundationModelsAgentMemoryEventKind: String, Codable, Sendable {
   case retrievalStarted
   case retrievalFiltered
   case retrievalCompleted
+  /// Its `record_count` is from before the final check, which can still drop records.
   case contextInjected
   case episodePersisted
   case candidateProposed

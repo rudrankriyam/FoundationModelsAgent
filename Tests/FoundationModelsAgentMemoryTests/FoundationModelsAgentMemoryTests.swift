@@ -402,6 +402,43 @@ struct FoundationModelsAgentMemoryTests {
     #expect(!results.contains { $0.id == record.id })
   }
 
+  @Test(
+    "A record forgotten while an observer handles an event is not used",
+    arguments: [FoundationModelsAgentMemoryEventKind.retrievalCompleted, .contextInjected])
+  func recheckAfterObservers(kind: FoundationModelsAgentMemoryEventKind) async throws {
+    let scope = try makeScope()
+    let store = InMemoryFoundationModelsAgentMemoryStore()
+    let record = try makeRecord(scope: scope, content: "favorite color is blue")
+    let coordinator = FoundationModelsAgentMemoryCoordinator(
+      scope: scope,
+      store: store,
+      disclosurePolicy: .init(destination: .onDevice),
+      observers: [
+        ClosureFoundationModelsAgentMemoryObserver { event in
+          guard event.kind == kind else { return }
+          _ = try? await store.tombstone(id: record.id, in: scope, reason: nil)
+        }
+      ]
+    )
+    try await store.save(record)
+
+    guard kind == .contextInjected else {
+      #expect(try await coordinator.search("favorite color").isEmpty)
+      return
+    }
+    let preparation = try await coordinator.prepare(
+      for: FoundationModelsAgentPluginRequest(
+        runID: UUID(),
+        prompt: Prompt("Recall"),
+        contextQuery: "favorite color",
+        metadata: [:],
+        mode: .explicitModel
+      )
+    )
+    #expect(preparation.contextBlocks.isEmpty)
+    #expect(preparation.events.isEmpty)
+  }
+
   @Test("Context packing is bounded, delimited, and records source identifiers")
   func boundedContext() async throws {
     let scope = try makeScope()

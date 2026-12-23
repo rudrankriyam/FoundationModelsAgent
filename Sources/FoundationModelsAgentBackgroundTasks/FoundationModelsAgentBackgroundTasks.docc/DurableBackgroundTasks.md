@@ -193,6 +193,11 @@ Settled tasks stay in the store until the app calls
 `removeSettledTasks(settledBefore:)`. A settled parent stays while any of its
 descendants does.
 
+After a cancelled task is removed, `submit` can throw `duplicateTaskID` for the
+same ID until the old execution has ended, although `record(for:)` returns
+`nil`. Try again later, or use a new ID. A factory that ignores cancellation and
+never returns keeps both the ID and its slot until the process ends.
+
 ## Process runtime is not OS runtime
 
 Durability answers, "What should this app do when it runs again?" It does not

@@ -81,6 +81,8 @@ enforces exact scope, active status, temporal validity, disclosure sensitivity,
 and tombstones. Results use deterministic relevance, authority, recency, and ID
 ordering. The default prompt budget is eight records and 6,000 characters.
 Record boundaries and provenance are preserved, and truncation is labeled.
+A record that is forgotten or corrected while a search is running still counts
+toward the limit, so that search can return one record fewer.
 
 The injected block is explicitly marked untrusted evidence. It is placed before
 the original prompt, never in instructions. FoundationModelsAgent verifies and removes the
