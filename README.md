@@ -467,6 +467,11 @@ supplied automatically, so child receipts and Instruments signposts correlate
 with the parent without defining a second hierarchy. This API does not create
 background jobs, durable child handles, or a workflow DSL.
 
+A consultation that a tool starts from its own unstructured `Task` can continue
+after the parent has answered. If the parent's attempt is stopped, times out, or
+fails, the consultation can no longer call tools. Submit work that must outlive
+the parent to `BackgroundAgentTaskCoordinator`.
+
 See
 [Consulting foreground child agents](Sources/FoundationModelsAgent/FoundationModelsAgent.docc/ChildAgents.md)
 for the factory, policy, governance, evidence, and limit contracts.

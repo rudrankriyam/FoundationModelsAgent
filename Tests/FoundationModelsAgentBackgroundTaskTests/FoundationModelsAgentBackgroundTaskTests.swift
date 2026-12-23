@@ -1,8 +1,8 @@
 import Foundation
-import FoundationModelsAgent
 import Synchronization
 import Testing
 
+@testable import FoundationModelsAgent
 @testable import FoundationModelsAgentBackgroundTasks
 
 @Suite("Durable background task coordinator")
@@ -598,7 +598,7 @@ struct FoundationModelsAgentBackgroundTaskTests {
       store: InMemoryBackgroundAgentTaskStore(snapshot: snapshot(records: [record])),
       now: { now },
       executionFactory: { task, _ in
-        try await Task.sleep(for: .seconds(1))
+        try await Task.sleep(for: .seconds(60))
         return try successfulOutcome(for: task)
       })
     let timeouts = Mutex<[Duration]>([])
@@ -613,6 +613,41 @@ struct FoundationModelsAgentBackgroundTaskTests {
 
     #expect(timeouts.withLock { $0 } == [.seconds(40)])
     #expect(settled.terminalReason?.code == .budgetExceeded)
+  }
+
+  @Test("A task outlives the attempt that submitted it or the task queued before it")
+  func tasksOutliveSubmittingAttempt() async throws {
+    let chat = AgentSessionExecutionContextValue(
+      lineage: .root(), childBudget: ChildAgentInvocationBudget(), maximumChildDepth: .max)
+    let (chatIsRunning, endChat) = AsyncStream<Void>.makeStream()
+    let attemptsAreCurrent = Mutex<[Bool]>([])
+    let coordinator = try BackgroundAgentTaskCoordinator(
+      store: InMemoryBackgroundAgentTaskStore(),
+      configuration: .init(maximumConcurrentTasks: 1)
+    ) { task, _ in
+      for await _ in chatIsRunning {}
+      let isCurrent = AgentSessionExecutionContext.current?.attempt.isCurrent ?? true
+      attemptsAreCurrent.withLock { $0.append(isCurrent) }
+      return try successfulOutcome(for: task)
+    }
+    let request = BackgroundAgentTaskRequest(
+      prompt: "work", ownerID: "owner", parentLineage: testParentLineage,
+      recoveryPolicy: .readOnly)
+    let fromChat = try await AgentSessionExecutionContext.$current.withValue(chat) {
+      try await coordinator.submit(request)
+    }
+    // Nothing but the queue connects this one to the chat, whose task starts it.
+    let fromApp = try await coordinator.submit(
+      BackgroundAgentTaskRequest(
+        prompt: "work", ownerID: "owner", parentLineage: testParentLineage,
+        recoveryPolicy: .readOnly))
+
+    chat.attempt.end()
+    endChat.finish()
+    _ = try await coordinator.waitForSettlement(of: fromChat)
+    _ = try await coordinator.waitForSettlement(of: fromApp)
+
+    #expect(attemptsAreCurrent.withLock { $0 } == [true, true])
   }
 
   @Test("A replayable mutation must present its declared idempotency key")

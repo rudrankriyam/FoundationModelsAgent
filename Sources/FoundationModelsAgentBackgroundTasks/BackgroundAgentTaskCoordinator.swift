@@ -526,7 +526,7 @@ public actor BackgroundAgentTaskCoordinator {
       }
       settlementFailures[id] = nil
       running[id] = Task { [weak self] in
-        await self?.execute(id)
+        await withIndependentAgentAttempt { await self?.execute(id) }
       }
       releasePersistenceAccess()
     }

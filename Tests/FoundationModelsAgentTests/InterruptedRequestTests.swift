@@ -65,11 +65,23 @@ struct InterruptedRequestTests {
       model,
       usesProfile: false,
       configuration: .init(
-        responseTimeout: .seconds(1),
+        responseTimeout: .seconds(60),
         retryPolicy: try .transient(maximumAttempts: 2, delay: .zero)
       )
     )
-    #expect(try await send("Retry", to: session, streaming: streaming) == "next")
+    let isFirst = Mutex(true)
+    let expireFirst: @Sendable (Duration) async throws -> Void = { duration in
+      let expires = isFirst.withLock { first in
+        defer { first = false }
+        return first
+      }
+      guard expires else { return try await Task.sleep(for: duration) }
+      await model.state.waitForFirstRequest()
+    }
+    let answer = try await FoundationModelsAgentTimeoutClock.$sleep.withValue(expireFirst) {
+      try await send("Retry", to: session, streaming: streaming)
+    }
+    #expect(answer == "next")
     #expect(model.state.contexts.count == 2)
     let first = try #require(model.state.contexts.first ?? nil)
     let second = try #require(model.state.contexts.last ?? nil)
@@ -160,6 +172,102 @@ struct InterruptedRequestTests {
     #expect(events.contains(kind))
     if kind == .toolExecutionStarted { #expect(events.contains(.toolExecutionFailed)) }
     if kind == .profileToolAllowed { #expect(events.contains(.profileToolApprovalFailed)) }
+  }
+
+  @Test(
+    "A stopped attempt cannot call a tool while its request unwinds", arguments: [false, true])
+  func callWhileUnwinding(streaming: Bool) async throws {
+    let model = LingeringModel()
+    defer { model.state.release() }
+    let session = try makeSession(
+      model, usesProfile: false, configuration: .init(responseTimeout: .seconds(60)))
+    let (unwinding, finishUnwinding) = AsyncStream<Void>.makeStream()
+    // The request cannot finish unwinding before its timeout does, and this one ignores the stop.
+    let heldTimeout: @Sendable (Duration) async throws -> Void = { _ in
+      await Task { for await _ in unwinding {} }.value
+    }
+    let run = Task {
+      try await FoundationModelsAgentTimeoutClock.$sleep.withValue(heldTimeout) {
+        try await send("Go", to: session, streaming: streaming)
+      }
+    }
+    await model.state.waitForFirstRequest()
+    let context = try #require(model.state.contexts.first ?? nil)
+    let governed = try await GovernedCalls(lineage: context.lineage)
+
+    run.cancel()
+    let clock = ContinuousClock()
+    let limit = clock.now.advanced(by: .seconds(5))
+    while context.attempt.isCurrent, clock.now < limit {
+      try await Task.sleep(for: .milliseconds(1))
+    }
+    await AgentSessionExecutionContext.$current.withValue(context) {
+      await #expect(throws: (any Error).self) { try await governed.callTool() }
+      await #expect(throws: (any Error).self) { try await governed.callInProfile() }
+    }
+    #expect(governed.toolRuns == 0)
+
+    finishUnwinding.finish()
+    await #expect(throws: (any Error).self) { try await run.value }
+  }
+
+  @Test(
+    "The output of a profile tool is recorded when its attempt has ended", arguments: [false, true])
+  func outputAfterAttempt(governed: Bool) async throws {
+    let tool = CountedTool { AgentSessionExecutionContext.current?.attempt.end() }
+    let model = RecordedLanguageModel(steps: [
+      .toolCall(name: tool.name, argumentsJSON: #"{"value":"x"}"#), .response(text: "done"),
+    ])
+    let session = try AgentSession(
+      checkpointCompatibilityID: "output-v1",
+      toolGovernance: governed
+        ? .init(trusting: DynamicProfileToolRegistry(tools: [tool])) : nil
+    ) {
+      LanguageModelSession.Profile { tool }.model(model)
+    }
+
+    await #expect(throws: (any Error).self) { try await session.respond(to: "Go") }
+
+    let events = try #require(await session.lastRun()).events.map(\.kind)
+    #expect(events.contains(.nativeToolOutputRecorded))
+    #expect(model.recorder.capturedTranscripts().count == 1)
+  }
+
+  @Test("A child consultation ends with its parent's attempt, an independent session does not")
+  func nestedSessions() async throws {
+    let parent = AgentSessionExecutionContextValue(
+      lineage: .root(), childBudget: ChildAgentInvocationBudget(), maximumChildDepth: .max)
+    let calls = ToolRunCount()
+    let tool = CountedTool { calls.value.withLock { $0 += 1 } }
+    let makeSession: @Sendable () throws -> AgentSession = {
+      try AgentSession(
+        model: RecordedLanguageModel(steps: [
+          .toolCall(name: tool.name, argumentsJSON: #"{"value":"x"}"#), .response(text: "done"),
+        ]),
+        tools: [tool],
+        toolConfiguration: .init(
+          policy: ApprovalRequiredToolPolicy(
+            provider: ClosureFoundationModelsAgentApprovalProvider { _ in
+              parent.attempt.end()
+              return .approve
+            }))
+      )
+    }
+    let definition = try ChildAgentDefinition(
+      identifier: "nested_child", description: "Uses a tool."
+    ) { _ in
+      try makeSession()
+    }
+    let consultation = ChildAgentTool(definition: definition)
+
+    try await AgentSessionExecutionContext.$current.withValue(parent) {
+      let result = try await consultation.call(arguments: ChildAgentRequest(task: "Go"))
+      #expect(result.status != .succeeded)
+      #expect(calls.value.withLock { $0 } == 0)
+
+      #expect(try await makeSession().respond(to: "Go").content == "done")
+      #expect(calls.value.withLock { $0 } == 1)
+    }
   }
 
   @Test(
