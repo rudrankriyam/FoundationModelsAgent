@@ -450,11 +450,19 @@ enum AgentSessionExecutionContext {
     _ attempt: AgentModelAttempt,
     isolation: isolated (any Actor)? = #isolation,
     operation: () async throws -> Value
-  ) async throws -> Value {
+  ) async rethrows -> Value {
     var context = current
     context?.attempt = attempt
     return try await $current.withValue(context, operation: operation, isolation: isolation)
   }
+}
+
+/// Runs work that can outlive the attempt it was started from, such as a background task.
+package func withIndependentAgentAttempt(
+  isolation: isolated (any Actor)? = #isolation,
+  operation: () async -> Void
+) async {
+  await AgentSessionExecutionContext.withAttempt(AgentModelAttempt(), operation: operation)
 }
 
 private func makeChildProfileSession<
