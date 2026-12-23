@@ -209,17 +209,18 @@ LanguageModelSession.Profile {
 }
 .model(model)
 .summarizeHistory(entryThreshold: 50, model: summarizer)
-.rollingWindow(entries: 10)
 .droppingCompletedToolCalls()
 ```
 
-`summarizeHistory`, `rollingWindow`, and `droppingCompletedToolCalls` come from
+`summarizeHistory` and `droppingCompletedToolCalls` come from
 Apple's `foundation-models-utilities` package. They execute inside an opaque
 dynamic profile and use entry-based policy. FoundationModelsAgent's
 `.summarize(using:)` is the explicit-model alternative: native token overflow
 triggers it and the outer session validates, remeasures, and audits the result.
 It does not replace Apple's profile modifiers or Skills abstractions.
 
-`rollingWindow(entries:)` alone is not guaranteed to preserve prompt-led
-tool-turn boundaries. Test the chosen composition with the app's real tools
+`rollingWindow(entries:)` keeps the last entries of the whole transcript. Once a
+chat is longer than the window, it drops the first entry, which holds the
+instructions and tool definitions. It can also split a tool turn. Avoid it in
+a profile that relies on instructions or tools. Test the chosen composition with the app's real tools
 and persistence policy.

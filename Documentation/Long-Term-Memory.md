@@ -1,5 +1,7 @@
 # Long-Term Memory
 
+> **Experimental:** This module can change its API and stored format in a minor release.
+
 `FoundationModelsAgentMemory` adds local, inspectable memory without changing Foundation
 Models' `LanguageModel`, `Prompt`, `Transcript`, `Tool`, or `Generable` types.
 It is optional and has no embedding, vector-database, graph, or cloud
