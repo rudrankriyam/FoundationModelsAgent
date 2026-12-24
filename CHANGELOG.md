@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.7.0 - Unreleased
+## 0.7.0 - 2026-12-24
 
 - After a stop or timeout, the session continues on a fresh native session. A
   half answer is no longer saved as a finished turn, and the next message no
